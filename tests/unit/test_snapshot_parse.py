@@ -4029,3 +4029,37 @@ class TestDetectPasswordRefs:
         result = await gen._detect_password_refs(page, refs)
 
         assert result == set()
+
+    @pytest.mark.asyncio
+    async def test_evaluate_is_bounded_by_password_check_timeout(self, gen: SnapshotGenerator) -> None:
+        """Without a timeout, a textbox removed after the aria snapshot makes
+        Playwright auto-wait its 30 s default (closing-dialog stall)."""
+        from bridgic.browser import _timeouts
+        refs = {
+            "abc12345": RefData(selector="", role="textbox", name="Page", playwright_ref="e5"),
+        }
+        page = MagicMock()
+        loc = MagicMock()
+        loc.evaluate = AsyncMock(return_value=False)
+        page.locator.return_value = loc
+
+        await gen._detect_password_refs(page, refs)
+
+        assert loc.evaluate.await_args.kwargs["timeout"] == _timeouts.PASSWORD_CHECK_MS
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_logged_at_warning(self, gen: SnapshotGenerator, caplog) -> None:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        refs = {
+            "abc12345": RefData(selector="", role="textbox", name="Page", playwright_ref="e5"),
+        }
+        page = MagicMock()
+        loc = MagicMock()
+        loc.evaluate = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout 1000ms exceeded"))
+        page.locator.return_value = loc
+
+        with caplog.at_level("WARNING", logger="bridgic.browser.session._snapshot"):
+            result = await gen._detect_password_refs(page, refs)
+
+        assert result == set()
+        assert any("no longer resolvable" in r.message for r in caplog.records)

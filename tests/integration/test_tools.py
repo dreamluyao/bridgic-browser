@@ -156,21 +156,33 @@ class TestNavigationTools:
         assert "duckduckgo.com" in info
 
     @pytest.mark.asyncio
-    async def test_ref_invalidated_after_go_back(self, browser):
-        """task.md §8.1: go_back drops the snapshot cache; a stale ref must
-        raise instead of silently resolving to a wrong same-role element."""
+    async def test_ref_after_go_back(self, browser):
+        """task.md §8.1: go_back drops the snapshot cache; an old ref must never
+        silently resolve to a *wrong* element.
+
+        Since the bounded ref-resolution retry (7238141), a miss re-snapshots
+        and retries. Refs are content hashes, so going back to the *same* page
+        legitimately resolves the ref to the *same* element - asserted via
+        outerHTML. On a page without that element it must still raise.
+        """
         snapshot = await browser.get_snapshot_text(interactive=True, full_page=True)
         refs = extract_refs_from_snapshot(snapshot)
         assert refs, f"test page must yield at least one ref:\n{snapshot}"
-        stale_ref = next(iter(refs))
+        old_ref = next(iter(refs))
+        original = await (await browser.get_element_by_ref(old_ref)).evaluate("e => e.outerHTML")
 
         page = await browser.get_current_page()
         await page.click("#link-form")
         await asyncio.sleep(0.2)
         await browser.go_back()
 
+        resolved = await browser.get_element_by_ref(old_ref, timeout=10)
+        assert resolved is not None
+        assert await resolved.evaluate("e => e.outerHTML") == original
+
+        await browser.navigate_to("data:text/html,<p>other page</p><button>x</button>")
         with pytest.raises(BridgicBrowserError) as exc_info:
-            await browser.click_element_by_ref(stale_ref)
+            await browser.click_element_by_ref(old_ref)
         code = getattr(exc_info.value, "code", "")
         assert (
             code in {"REF_NOT_AVAILABLE", "NOT_FOUND", "INVALID_REF"}

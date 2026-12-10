@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import sys
@@ -42,6 +43,8 @@ from ._launch import (
     _RETRIABLE_LAUNCH_TOKENS as _RETRIABLE_LAUNCH_TOKENS,
     _detect_system_chrome as _detect_system_chrome,
     _is_retriable_launch_exc as _is_retriable_launch_exc,
+    _is_sandbox_launch_failure as _is_sandbox_launch_failure,
+    _linux_sandbox_unusable as _linux_sandbox_unusable,
     _retriable_launch as _retriable_launch,
     _write_launch_debug_log as _write_launch_debug_log,
 )
@@ -487,7 +490,11 @@ class Browser:
         for k, v in _cfg.items():
             kwargs.setdefault(k, v)
 
-        # Headed mode: auto-set chromium_sandbox=True to prevent --no-sandbox warning
+        # Headed mode: auto-set chromium_sandbox=True to prevent --no-sandbox warning.
+        # Only a default: on Linux hosts where the sandbox can't start (root,
+        # Ubuntu 23.10+ AppArmor userns restriction) _get_launch_options turns
+        # it back off, unless the caller set chromium_sandbox explicitly.
+        self._sandbox_explicit = "chromium_sandbox" in kwargs
         if headless is False:
             kwargs.setdefault('chromium_sandbox', True)
 
@@ -568,6 +575,14 @@ class Browser:
         # double-swap the video/download handlers. `_close_page` adds the page
         # here for the duration of `await page.close()` so the listener defers.
         self._explicitly_closing: Set[Page] = set()
+        # Owned page -> monotonic time of its most recent Playwright
+        # `download` event. When a `target=_blank` popup turns straight into a
+        # download, Playwright fires that event on the *opener* (the popup is
+        # not initialised yet) just before reporting the popup itself. Used by
+        # `_maybe_adopt_page` to recognise download-only popups.
+        self._last_download_at: Dict[Page, float] = {}
+        # Strong refs to fire-and-forget tasks (asyncio only keeps weak ones).
+        self._background_tasks: Set["asyncio.Task[Any]"] = set()
         # Constructor opt-in for popup follow behaviour. When True, a popup
         # whose `opener() is self._page` becomes the new `self._page`. Set to
         # False to keep `self._page` fixed (popups still join `_owned_pages`).
@@ -1028,7 +1043,41 @@ class Browser:
             if key in self._extra_kwargs:
                 options[key] = self._extra_kwargs[key]
 
+        if options.get("chromium_sandbox") and not getattr(self, "_sandbox_explicit", False):
+            reason = _linux_sandbox_unusable(
+                uses_system_chrome=bool(options.get("channel") or options.get("executable_path"))
+            )
+            if reason:
+                options["chromium_sandbox"] = False
+                logger.info(
+                    "Chromium sandbox disabled: %s. Pass chromium_sandbox=True to force it.",
+                    reason,
+                )
+
         return options
+
+    async def _launch_with_sandbox_fallback(self, launcher: Any, options: Dict[str, Any], *, mode: str) -> Any:
+        """Launch; if Chromium's sandbox can't start, retry once without it.
+
+        Backstop for hosts `_linux_sandbox_unusable` can't predict (e.g. a
+        system Chrome without a working AppArmor profile). Never overrides an
+        explicit `chromium_sandbox=True`.
+        """
+        try:
+            return await _retriable_launch(lambda: launcher(**options), mode=mode)
+        except Exception as exc:
+            if (
+                options.get("chromium_sandbox")
+                and not getattr(self, "_sandbox_explicit", False)
+                and _is_sandbox_launch_failure(exc)
+            ):
+                logger.warning(
+                    "[%s] Chromium sandbox failed to start; retrying with "
+                    "chromium_sandbox=False (set it explicitly to silence this)", mode,
+                )
+                retry_options = {**options, "chromium_sandbox": False}
+                return await _retriable_launch(lambda: launcher(**retry_options), mode=mode)
+            raise
 
     def _get_context_options(self) -> Dict[str, Any]:
         """Get options for browser.new_context() method.
@@ -1187,19 +1236,41 @@ class Browser:
 
         Gated to window.top so cross-origin challenge iframes (Cloudflare Turnstile
         etc.) keep their native window.print and their global namespace is unchanged.
+
+        The override signals Python through a console.debug token picked up by
+        the context's `console` event - deliberately NOT `expose_binding`.
+        Playwright installs an exposed binding into EVERY frame, including
+        Cloudflare's cross-origin challenge iframe, and Cloudflare detects it:
+        with the binding, the scrapingcourse.com managed challenge never
+        cleared in headed mode (0.1.0-0.1.1 regression vs 0.0.5); with only
+        this top-frame override it clears in ~7s. A console listener injects
+        nothing into any frame.
         """
-        await context.expose_binding("__bridgicPrint__", self._handle_print_trigger)
+        token = f"__bridgic_print__:{secrets.token_hex(8)}"
+        self._print_token = token
+
+        def _on_console(msg: Any) -> None:
+            try:
+                if msg.type != "debug" or msg.text != token:
+                    return
+                page = msg.page
+            except Exception:
+                return
+            if page is None:
+                return
+            task = asyncio.create_task(self._save_print_pdf(page))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        context.on("console", _on_console)
         await context.add_init_script(
-            "if (window === window.top) { window.print = () => window.__bridgicPrint__(); }"
+            "if (window === window.top) { const __t = " + json.dumps(token) + ";"
+            " window.print = function print() { console.debug(__t); }; }"
         )
         logger.debug("[_setup_print_intercept] window.print() intercepted")
 
-    async def _handle_print_trigger(self, source: Dict[str, Any], *args: Any) -> None:
-        """Called from JS when window.print() fires; saves the page as a PDF."""
-        page = source.get("page")
-        if page is None:
-            logger.warning("[print_intercept] no page in binding source, skipping")
-            return
+    async def _save_print_pdf(self, page: "Page") -> None:
+        """Called when the top frame's window.print() fires; saves the page as a PDF."""
 
         filename = f"print-{time.strftime('%Y%m%d-%H%M%S')}.pdf"
         if self._downloads_path:
@@ -1514,6 +1585,35 @@ class Browser:
             asyncio.create_task(_patch(w))
         page.on("worker", lambda w: asyncio.create_task(_patch(w)))
 
+    def _arm_service_worker_stealth(self, context: Any) -> None:
+        """R3 for service workers: they are context-level, so `page.on('worker')`
+        never sees them, and the construct-time wrapper can't reach them
+        (browsers reject blob: service worker scripts). Inject the worker stealth
+        body after start - not first-line, same caveat as `_arm_worker_stealth`.
+        Headless-only for the same iframe reason. Chromium-only Playwright API.
+        """
+        if not self.stealth_enabled or context is None or not self._headless:
+            return
+        worker_script = (
+            self._stealth_builder.get_worker_init_script(locale=self._locale)
+            if self._stealth_builder else None
+        )
+        if not worker_script:
+            return
+
+        async def _patch(worker: "Worker") -> None:
+            try:
+                await worker.evaluate(worker_script)
+            except Exception:
+                logger.debug("service worker stealth inject failed", exc_info=True)
+
+        try:
+            for w in context.service_workers:
+                asyncio.create_task(_patch(w))
+            context.on("serviceworker", lambda w: asyncio.create_task(_patch(w)))
+        except Exception:
+            logger.debug("service worker stealth hook unavailable", exc_info=True)
+
     def _arm_r6_webdriver_delete(self, page: "Page") -> None:
         """R6: in headed mode, delete `Navigator.prototype.webdriver` from the
         *main frame* so `'webdriver' in navigator` returns false.
@@ -1825,10 +1925,9 @@ class Browser:
                 self._ensure_pdf_download_preference(Path(persistent_options["user_data_dir"]))
                 logger.debug(f"Persistent context options: {persistent_options}")
                 _write_launch_debug_log(persistent_options, mode="persistent_context")
-                self._context = await _retriable_launch(
-                    lambda: self._playwright.chromium.launch_persistent_context(
-                        **persistent_options
-                    ),
+                self._context = await self._launch_with_sandbox_fallback(
+                    self._playwright.chromium.launch_persistent_context,
+                    persistent_options,
                     mode="persistent_context",
                 )
                 self._browser = self._context.browser
@@ -1838,8 +1937,9 @@ class Browser:
                 launch_options = self._get_launch_options()
                 logger.debug(f"Launch options: {launch_options}")
                 _write_launch_debug_log(launch_options, mode="launch")
-                self._browser = await _retriable_launch(
-                    lambda: self._playwright.chromium.launch(**launch_options),
+                self._browser = await self._launch_with_sandbox_fallback(
+                    self._playwright.chromium.launch,
+                    launch_options,
                     mode="launch",
                 )
 
@@ -1904,6 +2004,7 @@ class Browser:
                     "page",
                     lambda p: self._arm_worker_stealth(p),
                 )
+                self._arm_service_worker_stealth(self._context)
 
             # R6 — headed-only — delete `Navigator.prototype.webdriver` from the
             # main frame on every navigation. Per-frame execution context, so
@@ -2498,6 +2599,9 @@ class Browser:
         # listener); keep the simpler clear() + post-fire-no-op pattern.
         self._owned_pages.clear()
         self._focus_stack.clear()
+        self._last_download_at.clear()
+        for task in list(self._background_tasks):
+            task.cancel()
 
         # Close context.
         # - Launch / persistent: close context (auto-closes browser).
@@ -2946,7 +3050,17 @@ class Browser:
                         await session.detach()
                     except Exception:
                         pass
-        return await page.title()
+        # Same hang outside CDP-borrowed mode for a tab that never got a
+        # document (e.g. a popup that turned straight into a download and was
+        # left open): bound it and fall back to the URL.
+        try:
+            return await asyncio.wait_for(page.title(), timeout=_timeouts.PAGE_TITLE_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[_get_page_title] title() timed out after %.1fs (tab has no "
+                "document context?); using URL instead", _timeouts.PAGE_TITLE_S,
+            )
+            return page.url
 
     async def get_page_desc(self, page: Optional[Page] = None) -> Optional[PageDesc]:
         if not page:
@@ -2996,10 +3110,18 @@ class Browser:
         self._focus_stack.append(page)
         try:
             page.on("close", self._on_owned_page_close)
+            page.on("download", self._on_owned_page_download)
         except Exception:
             # Best-effort: if listener registration fails (page already gone,
             # mock with no `on`), we still leave it tracked — _select_fallback
             # will gracefully skip closed pages via is_closed() checks.
+            pass
+
+    def _on_owned_page_download(self, download: Any) -> None:
+        """`download` listener: remember when each owned page last downloaded."""
+        try:
+            self._last_download_at[download.page] = time.monotonic()
+        except Exception:
             pass
 
     def _on_owned_page_close(self, page: Page) -> None:
@@ -3018,6 +3140,7 @@ class Browser:
         TargetClosedError. We schedule an async heal to install a fallback.
         """
         self._owned_pages.discard(page)
+        self._last_download_at.pop(page, None)
         try:
             self._focus_stack.remove(page)
         except ValueError:
@@ -3165,10 +3288,71 @@ class Browser:
             return
         self._mark_owned(page)
         if self._auto_follow_popups and opener is self._page:
+            if self._is_documentless_popup(page):
+                # Never make a tab without a document the active page: every
+                # page call on it (title, evaluate, snapshot) would wait for a
+                # JS context that never comes. All other popups are followed.
+                download_only = self._opener_downloaded_recently(opener)
+                logger.info(
+                    "[_maybe_adopt_page] popup has no document%s; not following it",
+                    " (download-only popup)" if download_only else "",
+                )
+                if download_only:
+                    self._schedule_download_popup_close(page)
+                return
             try:
                 await self._switch_self_page_to(page)
             except Exception as e:
                 logger.debug("[_maybe_adopt_page] follow-switch failed: %s", e)
+
+    @staticmethod
+    def _is_documentless_popup(page: Page) -> bool:
+        """True if Playwright reported *page* without it ever committing a document.
+
+        Playwright only reports a popup once its first real navigation commits
+        - or, when that navigation turned into a download, via its error path
+        with a placeholder main frame whose URL is ``""``. Legitimately blank
+        popups (``window.open()``, ``about:blank``, document.write) report
+        ``"about:blank"``, so only the exact empty string is matched.
+        """
+        url = getattr(page, "url", None)
+        return isinstance(url, str) and url == ""
+
+    def _opener_downloaded_recently(self, opener: Page) -> bool:
+        ts = self._last_download_at.get(opener)
+        return ts is not None and (
+            time.monotonic() - ts <= _timeouts.DOWNLOAD_POPUP_MATCH_WINDOW_S
+        )
+
+    def _schedule_download_popup_close(self, page: Page) -> None:
+        """Close a download-only popup after a grace period, if Chrome hasn't.
+
+        Safe for the download: once started it is owned by the browser's
+        download manager, and Playwright attributed the `download` event to
+        the opener, so DownloadManager's save task is keyed to the opener too.
+        """
+        grace = _timeouts.DOWNLOAD_POPUP_CLOSE_GRACE_S
+        if grace < 0:
+            return
+
+        async def _close_later() -> None:
+            await asyncio.sleep(grace)
+            if self._closing:
+                return
+            try:
+                if page.is_closed():
+                    return  # Chrome already closed it (the usual case).
+                await asyncio.wait_for(page.close(), timeout=_timeouts.PAGE_CLOSE_S)
+                logger.info("[_maybe_adopt_page] closed leftover download-only popup")
+            except Exception as e:
+                logger.debug("[_maybe_adopt_page] download popup close failed: %s", e)
+
+        try:
+            task = asyncio.create_task(_close_later())
+        except RuntimeError:
+            return
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _switch_self_page_to(self, new_page: Page) -> None:
         """Move `self._page` to *new_page*, keeping side-effects in sync.

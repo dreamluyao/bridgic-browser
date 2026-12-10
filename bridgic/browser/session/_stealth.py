@@ -49,6 +49,7 @@ def build_ua_metadata(chrome_version: str) -> Dict[str, Any]:
     Keeps Sec-CH-UA brands consistent with our cleaned navigator.userAgent.
     """
     major = (chrome_version.split(".")[0] if chrome_version else "156")
+    full = chrome_version or "156.0.0.0"
     plat_name = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, "Linux")
     plat_ver = "10.15.7" if sys.platform == "darwin" else ("10.0" if sys.platform == "win32" else "6.0")
     arch = "arm" if "arm" in (_platform.machine() or "").lower() else "x86"
@@ -58,7 +59,16 @@ def build_ua_metadata(chrome_version: str) -> Dict[str, Any]:
             {"brand": "Not_A Brand",   "version": "8"},
             {"brand": "Chromium",      "version": major},
         ],
-        "fullVersion": chrome_version or "156.0.0.0",
+        # Without this, getHighEntropyValues(['fullVersionList']) (and the
+        # Sec-CH-UA-Full-Version-List header) fall back to Chromium's own
+        # default list - "Not:A-Brand"/"Chromium", no "Google Chrome" - which
+        # contradicts `brands` above. Keep the same order and brands.
+        "fullVersionList": [
+            {"brand": "Google Chrome", "version": full},
+            {"brand": "Not_A Brand",   "version": "8.0.0.0"},
+            {"brand": "Chromium",      "version": full},
+        ],
+        "fullVersion": full,
         "platform": plat_name,
         "platformVersion": plat_ver,
         "architecture": arch,
@@ -204,14 +214,17 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
     configurable: true,
   });
 
-  // ── Worker / SharedWorker / ServiceWorker wrappers (R3) ──────────────────
+  // ── Worker / SharedWorker wrappers (R3) ─────────────────────────────────
   // page.on('worker') / page.on('serviceworker') are too late: detection libs
   // spawn workers and synchronously postMessage navigator props back. CDP
-  // `worker.evaluate` is async — it always loses this race.
+  // `worker.evaluate` is async — it always loses this race (pausing workers
+  // via Target.setAutoAttach was measured at ~93% first-line coverage, since
+  // Playwright resumes them itself).
   //
-  // Hook the worker spawn APIs at construct/register time and prepend our
-  // stealth code via importScripts so it runs FIRST inside the new worker,
-  // before any line of detector code touches navigator.
+  // Hook the worker constructors and swap in a blob: wrapper that runs our
+  // stealth code FIRST, then the real script - via importScripts for classic
+  // workers, via ordered static imports for module workers - before any line
+  // of detector code touches navigator.
   //
   // __BRIDGIC_WORKER_STEALTH__ is a JS-string-literal placeholder substituted
   // by get_init_script() with the full worker stealth body.
@@ -222,89 +235,115 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   // worker. We never touch iframe Workers.
   if ((function () { try { return window === window.top; } catch (_) { return false; } })()) {
   const _BRIDGIC_STEALTH = "__BRIDGIC_WORKER_STEALTH__";
-  const _bridgicWrapWorkerURL = (scriptURL) => {
+  const _origCreateObjectURL = URL.createObjectURL;
+  const _origRevokeObjectURL = URL.revokeObjectURL;
+  const _bridgicMakeURL = (parts) =>
+    _origCreateObjectURL.call(URL, new Blob(parts, { type: 'text/javascript' }));
+
+  // Page blob: URL -> Blob, held only until the page revokes the URL (the
+  // browser keeps the Blob alive exactly that long anyway). Lets the wrapper
+  // copy a blob worker's source at construct time: libraries (Vite inline
+  // workers, many detectors) revoke the URL right after `new Worker(url)`,
+  // while the wrapped worker only fetches it later, from inside the worker.
+  const _bridgicPageBlobs = new Map();
+  try {
+    URL.createObjectURL = _mkNative(function createObjectURL(obj) {
+      const url = _origCreateObjectURL.call(URL, obj);
+      try { if (obj instanceof Blob) _bridgicPageBlobs.set(url, obj); } catch (_) {}
+      return url;
+    }, 'createObjectURL');
+    URL.revokeObjectURL = _mkNative(function revokeObjectURL(url) {
+      try { _bridgicPageBlobs.delete(String(url)); } catch (_) {}
+      return _origRevokeObjectURL.call(URL, url);
+    }, 'revokeObjectURL');
+  } catch (_) {}
+
+  // One wrapper per (script, type): reusing the URL keeps SharedWorker
+  // instances shared (identity is keyed by script URL) and avoids leaking a
+  // blob per construct.
+  const _bridgicWrapCache = new Map();
+  let _bridgicStealthModuleURL = null;
+  const _bridgicWrapWorkerURL = (scriptURL, options) => {
     try {
-      const u = String(scriptURL);
-      const wrapper = _BRIDGIC_STEALTH + ";importScripts(" + JSON.stringify(u) + ");";
-      const blob = new Blob([wrapper], { type: 'application/javascript' });
-      return URL.createObjectURL(blob);
+      // Absolute first: inside the wrapper the base URL is our blob:, against
+      // which a relative URL like 'pdf.worker.mjs' cannot resolve.
+      let target = new URL(String(scriptURL), location.href).href;
+      const isModule = !!(options && typeof options === 'object' && options.type === 'module');
+      const key = (isModule ? 'module ' : 'classic ') + target;
+      const cached = _bridgicWrapCache.get(key);
+      if (cached) return cached;
+      if (target.startsWith('blob:')) {
+        const blob = _bridgicPageBlobs.get(target);
+        if (!blob) return scriptURL;  // unknown origin of the blob: leave untouched
+        target = _origCreateObjectURL.call(URL, blob);
+      }
+      let wrapped;
+      if (isModule) {
+        // Module workers cannot call importScripts. Static imports evaluate in
+        // order, so the stealth module still runs before any line of the
+        // target, and the target's own relative imports resolve against its
+        // real URL.
+        if (!_bridgicStealthModuleURL) _bridgicStealthModuleURL = _bridgicMakeURL([_BRIDGIC_STEALTH]);
+        wrapped = _bridgicMakeURL([
+          'import ' + JSON.stringify(_bridgicStealthModuleURL) + ';import ' + JSON.stringify(target) + ';',
+        ]);
+      } else {
+        wrapped = _bridgicMakeURL([_BRIDGIC_STEALTH + ';importScripts(' + JSON.stringify(target) + ');']);
+      }
+      _bridgicWrapCache.set(key, wrapped);
+      return wrapped;
     } catch (_) {
       return scriptURL;
     }
   };
-  // Only wrap blob: URLs (always same-origin to creator) and same-origin URLs.
-  // Cross-origin worker scripts (e.g. https://www.gstatic.com/recaptcha/...)
-  // would have our blob worker do `importScripts(crossOriginURL)`, which fails
-  // CORS unless the cross-origin host serves Access-Control-Allow-Origin — and
-  // most don't. Result: worker silently dies, library hangs forever
-  // (reCAPTCHA v3 was the regression that surfaced this).
-  // Detector libraries (incolumitas, fpscanner, etc.) build workers from
-  // inline `URL.createObjectURL(new Blob([code]))` — i.e. blob: URLs — so
-  // they're still wrapped and patched.
+  // Only wrap blob: / data: workers - the pattern detector libraries use
+  // (incolumitas, fpscanner, ...: `new Worker(URL.createObjectURL(new
+  // Blob([code])))`). Their base URL is already opaque, so the wrapper is
+  // transparent to them apart from stealth running first.
+  //
+  // Workers loaded from a real URL are NOT wrapped: inside a wrapper the base
+  // URL and `self.location` become our blob:, which breaks every relative path
+  // the worker resolves (fetch('/api'), XHR, importScripts('x.js')) and exposes
+  // a blob: location. They run untouched and get the worker stealth body via
+  // the post-start CDP injection (`Browser._arm_worker_stealth`), which is not
+  // guaranteed to beat the worker's first line. Cross-origin URL workers were
+  // never wrapped (importScripts across origins fails CORS - reCAPTCHA v3).
   const _bridgicWorkerWrapSafe = (scriptURL) => {
     try {
       const u = String(scriptURL);
-      if (u.startsWith('blob:') || u.startsWith('data:')) return true;
-      const parsed = new URL(u, location.href);
-      return parsed.origin === location.origin;
+      return u.startsWith('blob:') || u.startsWith('data:');
     } catch (_) {
       return false;
     }
   };
 
-  try {
-    const _OrigWorker = window.Worker;
-    if (_OrigWorker) {
-      const _W = new Proxy(_OrigWorker, {
-        construct(target, args) {
+  // Wrapped (blob:/data:) workers see the wrapper's blob: URL as
+  // `self.location` instead of the page-created one.
+  for (const _name of ['Worker', 'SharedWorker']) {
+    try {
+      const _Orig = window[_name];
+      if (!_Orig) continue;
+      const _P = new Proxy(_Orig, {
+        construct(target, args, newTarget) {
           try {
-            let [scriptURL, options] = args;
+            const [scriptURL, options] = args;
             if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-              return new target(_bridgicWrapWorkerURL(scriptURL), options);
+              const rest = args.slice(1);
+              return Reflect.construct(target, [_bridgicWrapWorkerURL(scriptURL, options), ...rest], newTarget);
             }
           } catch (_) {}
-          return new target(...args);
+          return Reflect.construct(target, args, newTarget);
         }
       });
-      _mkNative(_W, 'Worker');
-      Object.defineProperty(window, 'Worker', { value: _W, writable: true, configurable: true });
-    }
-  } catch (_) {}
+      _mkNative(_P, _name);
+      Object.defineProperty(window, _name, { value: _P, writable: true, configurable: true });
+    } catch (_) {}
+  }
 
-  try {
-    const _OrigSharedWorker = window.SharedWorker;
-    if (_OrigSharedWorker) {
-      const _SW = new Proxy(_OrigSharedWorker, {
-        construct(target, args) {
-          try {
-            let [scriptURL, options] = args;
-            if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-              return new target(_bridgicWrapWorkerURL(scriptURL), options);
-            }
-          } catch (_) {}
-          return new target(...args);
-        }
-      });
-      _mkNative(_SW, 'SharedWorker');
-      Object.defineProperty(window, 'SharedWorker', { value: _SW, writable: true, configurable: true });
-    }
-  } catch (_) {}
-
-  // ServiceWorker uses navigator.serviceWorker.register(url, options) — a
-  // method, not a constructor. importScripts works inside SWs the same way.
-  try {
-    if (navigator.serviceWorker && navigator.serviceWorker.register) {
-      const _origReg = navigator.serviceWorker.register.bind(navigator.serviceWorker);
-      navigator.serviceWorker.register = _mkNative(function register(scriptURL, options) {
-        try {
-          if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-            return _origReg(_bridgicWrapWorkerURL(scriptURL), options);
-          }
-        } catch (_) {}
-        return _origReg(scriptURL, options);
-      }, 'register');
-    }
-  } catch (_) {}
+  // navigator.serviceWorker.register is deliberately NOT wrapped: browsers
+  // reject blob: service worker scripts outright ("URL protocol ... is not
+  // supported"), so a wrapper can only break registration. Service workers
+  // get the late (CDP) worker patch instead.
   } // end top-frame-only Worker wrappers
 
   // ── navigator.languages ───────────────────────────────────────────────────
@@ -486,8 +525,10 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
 #     spec, but Playwright Chromium leaves them undefined in worker scope,
 #     producing a main↔worker diff that incolumitas explicitly probes
 #
-# UA in workers is automatically inherited from Network/Emulation
-# setUserAgentOverride applied on the parent page, so no UA patch needed here.
+#   - userAgent / appVersion / userAgentData brands: only when the worker
+#     still reports HeadlessChrome. Dedicated workers inherit the page's
+#     Emulation.setUserAgentOverride (R1); shared and service workers are
+#     separate targets and do not.
 _STEALTH_WORKER_SCRIPT: str = """
 (function () {
   try {
@@ -560,6 +601,60 @@ _STEALTH_WORKER_SCRIPT: str = """
         get: function () { return '20030107'; },
         configurable: true,
       });
+    }
+  } catch (_) {}
+  // UA: dedicated workers inherit R1's CDP override, but shared and service
+  // workers are separate targets it never reaches, so they report
+  // `HeadlessChrome/<ver>` and Chromium's default UA-CH brands. Rewrite only
+  // when the marker is present (no-op where the override already applied).
+  // Brands mirror build_ua_metadata(); versions come from this UA string,
+  // which carries the same Chrome version the page-side override uses.
+  // Limit: the HTTP User-Agent header of a shared worker's own requests is
+  // not reachable from JS and still says HeadlessChrome.
+  try {
+    const _rawUA = navigator.userAgent;
+    if (_rawUA && _rawUA.indexOf('HeadlessChrome') !== -1) {
+      const _cleanUA = _rawUA.replace(/HeadlessChrome/g, 'Chrome');
+      const _cleanAV = String(navigator.appVersion || '').replace(/HeadlessChrome/g, 'Chrome');
+      Object.defineProperty(navigator, 'userAgent', { get: function () { return _cleanUA; }, configurable: true });
+      Object.defineProperty(navigator, 'appVersion', { get: function () { return _cleanAV; }, configurable: true });
+      const _m = /Chrome\\/(\\d+)((?:\\.\\d+)*)/.exec(_cleanUA);
+      const _uad = navigator.userAgentData;
+      if (_m && _uad) {
+        const _major = _m[1], _full = _m[1] + _m[2];
+        const _mk = function (v, nab) {
+          return [
+            { brand: 'Google Chrome', version: v },
+            { brand: 'Not_A Brand', version: nab },
+            { brand: 'Chromium', version: v },
+          ];
+        };
+        const _brands = _mk(_major, '8');
+        Object.defineProperty(_uad, 'brands', { get: function () { return _brands.map(function (b) { return Object.assign({}, b); }); }, configurable: true });
+        const _origHEV = _uad.getHighEntropyValues;
+        if (typeof _origHEV === 'function') {
+          _uad.getHighEntropyValues = function getHighEntropyValues(hints) {
+            return _origHEV.call(this, hints).then(function (r) {
+              const out = Object.assign({}, r);
+              out.brands = _mk(_major, '8');
+              if ('fullVersionList' in out) out.fullVersionList = _mk(_full, '8.0.0.0');
+              if ('uaFullVersion' in out) out.uaFullVersion = _full;
+              return out;
+            });
+          };
+        }
+        const _origToJSON = _uad.toJSON;
+        if (typeof _origToJSON === 'function') {
+          _uad.toJSON = function toJSON() {
+            const j = _origToJSON.call(this);
+            j.brands = _mk(_major, '8');
+            return j;
+          };
+        }
+        // In worker scope the getter returns a NEW object on every access, so
+        // the patched instance must be pinned or the patches are thrown away.
+        Object.defineProperty(navigator, 'userAgentData', { get: function () { return _uad; }, configurable: true });
+      }
     }
   } catch (_) {}
   // WebGL vendor/renderer in worker (OffscreenCanvas) — must match main-thread

@@ -96,6 +96,29 @@ def _is_browser_closed_error(exc: BaseException) -> bool:
     return False
 
 
+class _BrowserDisconnectedError(Exception):
+    """Raised by the dispatcher when the Playwright browser is known disconnected.
+
+    Its message matches ``_BROWSER_CLOSED_PATTERNS`` so it takes the same
+    path as a Playwright TargetClosedError.
+    """
+
+
+def _is_browser_disconnected(browser: "Browser") -> bool:
+    """True only when a started browser reports it is no longer connected.
+
+    False before lazy start (no `_browser` yet) and in persistent-context mode,
+    where Playwright exposes no Browser object to ask.
+    """
+    b = getattr(browser, "_browser", None)
+    if b is None:
+        return False
+    try:
+        return b.is_connected() is False
+    except Exception:
+        return False
+
+
 def _is_browser_actually_alive(browser: "Browser") -> bool:
     """True when the underlying browser + context are still connected.
 
@@ -866,6 +889,17 @@ async def _dispatch_inner(browser: "Browser", command: str, args: Dict[str, Any]
 
     for _attempt in range(_max_attempts):
         try:
+            # A dead BROWSER also fires `close` on every page - before
+            # Playwright reports the disconnect - so the page self-heal below
+            # (and its reactive twin) may already have set `self._page = None`.
+            # The handler would then answer NO_ACTIVE_PAGE and the
+            # closed-browser branch (CDP auto-reconnect, BROWSER_CLOSED hint)
+            # would never run. By now the disconnect is known: route it there.
+            if command != "close" and _is_browser_disconnected(browser):
+                raise _BrowserDisconnectedError(
+                    "Target page, context or browser has been closed "
+                    "(browser disconnected)"
+                )
             # Heal a dead active page (e.g. a followed download popup that
             # self-closed via window.close()) before the handler touches
             # self._page. Best-effort; the handler's own NO_ACTIVE_PAGE guard

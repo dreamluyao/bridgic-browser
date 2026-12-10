@@ -228,9 +228,12 @@ Last verified 2026-05-12 (Playwright Chromium 143 / system Chrome 147 on macOS).
   generic-vendor leaks)
 - **UA / Sec-CH-UA** (headless-only via CDP `Emulation.setUserAgentOverride`)
   — `navigator.userAgent`, `userAgentData.brands`
-- **Web Worker / SharedWorker / Service Worker** (race-proof injection via
-  constructor wrap + `importScripts`) — main↔worker consistency for
-  `deviceMemory`, `languages`, `vendor`, `productSub`, `vendorSub`, WebGL
+- **Web Worker / SharedWorker / Service Worker** — main↔worker consistency for
+  `deviceMemory`, `languages`, `vendor`, `productSub`, `vendorSub`, WebGL, and
+  `userAgent` / `userAgentData` in shared and service workers. Race-proof
+  constructor-wrap injection for `blob:` / `data:` workers (the pattern
+  detectors use); workers loaded from a URL run untouched and are patched
+  right after start ([known limitations](docs/KNOWN_LIMITATIONS.md))
 - **CDP-attach detection** — `Debugger.setSkipAllPauses`, `console.*` `Error`
   pre-stringify (blocks `error.stack` getter probes)
 - **Anti devtools-detector** — `console.table` timing neutralization,

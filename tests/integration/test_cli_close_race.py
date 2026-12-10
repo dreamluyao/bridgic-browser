@@ -63,9 +63,9 @@ def short_env() -> Iterator[dict]:
     try:
         yield {
             "BRIDGIC_SOCKET": str(socket_path),
-            "BRIDGIC_BROWSER_JSON": (
-                f'{{"headless": true, "stealth": false, '
-                f'"user_data_dir": "{user_data}"}}'
+            # json.dumps: a hand-built string breaks on Windows paths.
+            "BRIDGIC_BROWSER_JSON": json.dumps(
+                {"headless": True, "stealth": False, "user_data_dir": str(user_data)}
             ),
             "_SHORT_DIR": str(short_dir),
         }
@@ -219,6 +219,11 @@ def test_snapshot_during_close_fails_cleanly(short_env: dict) -> None:
             "Connection refused",
             "shutting down",
             "Broken pipe",
+            # Same class as "Broken pipe": the request was still queued in the
+            # OS when the dying daemon stopped listening, so the connection
+            # closed with no reply (client EOF; marked retryable). Seen more
+            # often once browser.close() got faster (~0.1s on Windows).
+            "DAEMON_NO_RESPONSE",
             "OPERATION_FAILED",
             "Failed to get snapshot",
         )

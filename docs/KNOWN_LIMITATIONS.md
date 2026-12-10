@@ -177,11 +177,13 @@ function rather than the native `Worker`. Code that does
 `Worker.toString().includes('[native code]')` will fail unless they call
 `Function.prototype.toString.call(Worker)` (which our `_mkNative` covers).
 
-More importantly, the script source passed to `new Worker(scriptURL)` is
-wrapped via `importScripts(scriptURL)` inside a generated blob URL — the
-worker's *initial source line* runs our stealth patches before any user code.
-Special-purpose workers that depend on synchronous behavior at the very first
-instruction may observe a tiny additional latency.
+More importantly, a `blob:` or `data:` script passed to `new Worker(...)` /
+`new SharedWorker(...)` is replaced by a generated blob wrapper that runs our
+stealth patches first and then the original script (`importScripts` for
+classic workers, ordered static `import`s for `type: "module"`). Inside such a
+worker `self.location` is the wrapper's blob URL, not the one the page created.
+`URL.createObjectURL` / `revokeObjectURL` are patched (disguised as native) so
+a blob URL revoked right after `new Worker` still loads.
 
 ### Root Cause
 
@@ -196,15 +198,32 @@ worker-stealth code *before* the worker's first instruction.
   and `if (window === window.top)` in the wrapped section).
 - Falls through transparently for non-string scriptURL or anything that throws
   during URL re-wrap.
-- **Same-origin filter** — to avoid breaking cross-origin workers (we observed
-  this with reCAPTCHA v3's worker on `gstatic.com`, which hung indefinitely
-  because our blob worker's `importScripts(crossOriginURL)` failed CORS), the
-  wrap is gated by origin: only `blob:`, `data:`, and same-origin `scriptURL`s
-  are wrapped. Cross-origin worker URLs are passed through to the original
-  `Worker` constructor unchanged. Cross-origin workers therefore do not
-  receive the worker stealth patch — but detector libraries always build
-  workers from inline `URL.createObjectURL(new Blob([code]))` (which is
-  `blob:` and same-origin), so the filter has no real coverage cost.
+- **Only `blob:` / `data:` scripts are wrapped** - the pattern detector
+  libraries use (`URL.createObjectURL(new Blob([code]))`). Workers loaded from
+  a real URL, same-origin or not, run untouched: wrapping them made their base
+  URL `blob:` and broke every relative path inside them (`fetch('/api')`, XHR,
+  `importScripts('x.js')`), and cross-origin ones failed CORS outright
+  (reCAPTCHA v3 hung). URL-loaded dedicated workers and service workers receive
+  the worker stealth body via post-start CDP injection instead, which is **not
+  guaranteed to run before their first line**.
+- **`navigator.serviceWorker.register` is never wrapped** - browsers reject
+  `blob:` service worker scripts.
+
+### Shared / service worker user agent
+
+Dedicated workers inherit the page's `Emulation.setUserAgentOverride` (R1);
+shared and service workers are separate targets and do not. The worker stealth
+body rewrites `navigator.userAgent`, `appVersion` and `userAgentData`
+(brands, `getHighEntropyValues`, `toJSON`) whenever they still say
+`HeadlessChrome`. Remaining gaps:
+
+- A **`SharedWorker` loaded from a URL** gets neither the wrapper nor a
+  Playwright worker event, so it still reports `HeadlessChrome` and Chromium's
+  default brands.
+- The **HTTP `User-Agent` header of a shared worker's own requests** still says
+  `HeadlessChrome` (not reachable from JS). Service worker requests send the
+  cleaned header.
+- Worker requests do not send `Sec-CH-UA` headers the way page requests do.
 
 ### Workaround
 

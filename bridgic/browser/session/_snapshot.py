@@ -64,6 +64,8 @@ from dataclasses import dataclass
 from playwright.async_api import FrameLocator as AsyncFrameLocator, Page as AsyncPage, Locator as AsyncLocator
 
 from .._secrets import REDACTED
+from .. import _timeouts
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 logger = logging.getLogger(__name__)
 
@@ -2268,10 +2270,23 @@ class SnapshotGenerator:
                 if data.frame_path:
                     for local_nth in data.frame_path:
                         scope = scope.frame_locator(FRAME_ELEMENT_SELECTOR).nth(local_nth)
+                # Bounded: an element removed since the aria snapshot (e.g. a
+                # dialog still closing) would otherwise auto-wait 30 s.
                 is_password = await scope.locator(
                     f"aria-ref={data.playwright_ref}"
-                ).evaluate("el => el.tagName === 'INPUT' && el.type === 'password'")
+                ).evaluate(
+                    "el => el.tagName === 'INPUT' && el.type === 'password'",
+                    timeout=_timeouts.PASSWORD_CHECK_MS,
+                )
                 return ref_id if is_password else None
+            except PlaywrightTimeoutError:
+                logger.warning(
+                    "[_detect_password_refs] ref=%s no longer resolvable after "
+                    "%.0fms (element left the DOM after the snapshot?); "
+                    "skipping password check for it",
+                    ref_id, _timeouts.PASSWORD_CHECK_MS,
+                )
+                return None
             except Exception:
                 logger.debug(
                     "[_detect_password_refs] aria-ref check failed for ref=%s",

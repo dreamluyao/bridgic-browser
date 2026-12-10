@@ -77,6 +77,7 @@ Notes:
 - To start with an ephemeral (no persistent profile) session, pass `--clear-user-data` to `bridgic-browser open` / `bridgic-browser search`, or set `{"clear_user_data": true}` in `BRIDGIC_BROWSER_JSON`. These flags are only meaningful when starting a new daemon; they are ignored if a session is already running. **For a clean profile rather than no profile, set `user_data_dir` instead** — ephemeral sessions do not get the PDF-download preference (see `sdk-guide.md`).
 - To connect to an existing Chrome via CDP, pass `--cdp` to `bridgic-browser open` or `bridgic-browser search`, or set the `BRIDGIC_CDP` env var. The `--cdp` flag accepts a port number, `ws://`/`wss://` URL, `http://host:port`, or `auto`. Full enablement and behavior reference: `cdp-mode.md`.
 - When `headless=false` (headed mode) with stealth enabled and neither `channel` nor `executable_path` is specified, the daemon **auto-switches to system Chrome** (`channel=”chrome”`) if detected on the machine. This avoids Playwright’s bundled “Chrome for Testing” which is blocked by Google OAuth and shows a “test” label in the macOS Dock. If system Chrome is not installed, it falls back to Chrome for Testing.
+- **A page stuck on a bot challenge (e.g. Cloudflare "Just a moment...") on a server with no screen: try headed mode.** The default (headless + stealth) passes most bot detection, but Cloudflare's managed challenge challenged headless in every test regardless of stealth, while headed Chrome on an invisible display usually cleared it on its own within ~10s (some runs still get the "Verify you are human" checkbox — treat that as a hand-off to the user, not something to click automatically). Windows service / scheduled task: plain headed mode works as is — session 0 provides the hidden desktop. Linux: give it a virtual display with Xvfb (`apt install xvfb`). CLI: start one long-lived display first — `Xvfb :99 -screen 0 1920x1080x24 &` then `export DISPLAY=:99` before `bridgic-browser open --headed <url>`; don't wrap a single CLI call in `xvfb-run`, which closes the display when that call exits while the daemon's browser keeps running. SDK script: `xvfb-run -a -s "-screen 0 1920x1080x24" python my_script.py` with `Browser(headless=False)`. On Ubuntu 23.10+ the Chromium sandbox can't start for the bundled Chromium (or as root); bridgic turns it off automatically there — don't force `chromium_sandbox: true`. Ubuntu 26.04's default Python 3.14 can't install bridgic yet (its pydantic pin has no 3.14 wheel): use Python 3.12/3.13 (e.g. `uv venv --python 3.12`).
 
 ### Config Files and `BRIDGIC_BROWSER_JSON` Values
 
@@ -129,7 +130,7 @@ Notes:
 | `handle_sighup` | `true | false` | Playwright launch option. |
 | `env` | `{ "ENV": "VALUE", ... }` | Environment for browser process. |
 | `traces_dir` | string (path) | Playwright traces directory. |
-| `chromium_sandbox` | `true | false` | Chromium sandbox toggle. |
+| `chromium_sandbox` | `true | false` | Chromium sandbox toggle. Defaults to `true` in headed mode, except on Linux hosts where it can't start (root, Ubuntu 23.10+ AppArmor userns restriction with the bundled Chromium), where it is turned off automatically. An explicit value always wins. |
 | `firefox_user_prefs` | `{ "pref": value, ... }` | Firefox prefs dict. |
 
 #### Context kwargs (via `**kwargs`)

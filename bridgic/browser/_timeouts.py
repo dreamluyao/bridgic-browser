@@ -210,3 +210,43 @@ milliseconds in practice; anything slower means the fallback itself is stuck
 and should fail fast so the caller sees a clean timeout. Override via
 ``BRIDGIC_FALLBACK_DISPATCH_TIMEOUT_MS`` when a slow CI needs more headroom.
 """
+
+PAGE_TITLE_S: float = _float_env("BRIDGIC_PAGE_TITLE_TIMEOUT", 5.0)
+"""Ceiling for reading a page's title (``Browser._get_page_title``).
+
+``page.title()`` waits on Playwright's main-world execution context. A tab
+that never got a document - e.g. a ``target=_blank`` popup that turned
+straight into a download and was not closed by Chrome - has no such context,
+so the call would otherwise hang forever and take ``tabs`` / ``snapshot`` and
+every other title-reading command down with it. On timeout the caller falls
+back to the page URL.
+"""
+
+DOWNLOAD_POPUP_CLOSE_GRACE_S: float = _float_env(
+    "BRIDGIC_DOWNLOAD_POPUP_CLOSE_GRACE", 2.0
+)
+"""How long bridgic waits before closing a download-only popup itself.
+
+Chrome normally closes a tab whose only navigation became a download as soon
+as the download starts. Where it does not (observed on Linux headless), the
+leftover tab has no document and is useless. bridgic never makes such a tab
+active, and after this grace period closes it if it is still open. Closing it
+does not interrupt the download: once started, a download belongs to the
+browser's download manager, not to the tab. Set to a negative value to never
+auto-close.
+"""
+
+DOWNLOAD_POPUP_MATCH_WINDOW_S: float = 5.0
+"""How recently the opener must have fired a ``download`` event for a
+document-less popup to be treated as download-only (and auto-closed)."""
+
+PASSWORD_CHECK_MS: float = _float_env("BRIDGIC_PASSWORD_CHECK_TIMEOUT_MS", 1000.0)
+"""Per-textbox ceiling for the snapshot's password-field check.
+
+``SnapshotGenerator._detect_password_refs`` resolves each ``textbox`` ref via
+its ephemeral ``aria-ref`` right after the aria snapshot. When the element is
+removed in between (e.g. a dialog still animating closed after Escape),
+Playwright's locator auto-wait would otherwise block for its 30 s default on
+an element that will never come back. The checks run concurrently, so this
+bounds the whole step. A live element resolves in milliseconds.
+"""

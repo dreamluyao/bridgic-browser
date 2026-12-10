@@ -18,6 +18,9 @@ from bridgic.browser.session import Browser, StealthConfig
 import bridgic.browser.session._browser as _browser_module
 from bridgic.browser import _timeouts as _bridgic_timeouts
 
+# The real function, captured before the autouse fixture below stubs it.
+_ORIG_ENSURE_PDF = Browser._ensure_pdf_download_preference
+
 
 @pytest.fixture(autouse=True)
 def _isolate_config():
@@ -26,9 +29,46 @@ def _isolate_config():
     _mock_udd = MagicMock(spec=Path)
     _mock_udd.__str__ = MagicMock(return_value=str(_REAL_UDD))
     _mock_udd.mkdir = MagicMock()
+    # _start() writes Chrome's Preferences under the (mocked) user-data dir
+    # before launch. Against a MagicMock path that fails on Windows and would
+    # create a "<MagicMock ...>/Default" folder in the CWD elsewhere. The
+    # function itself is covered with a real tmp dir in TestPdfDownloadPreference.
+    # The always-on print intercept is stubbed too: tests here count
+    # add_init_script calls to pin *stealth* behaviour. Print interception has
+    # its own tests (test_browser_methods.py, integration/test_print_intercept.py).
     with patch("bridgic.browser._config._load_config_sources", return_value={}), \
-         patch("bridgic.browser.session._browser.BRIDGIC_USER_DATA_DIR", _mock_udd):
+         patch("bridgic.browser.session._browser.BRIDGIC_USER_DATA_DIR", _mock_udd), \
+         patch.object(Browser, "_ensure_pdf_download_preference", staticmethod(lambda _udd: None)), \
+         patch.object(Browser, "_setup_print_intercept", AsyncMock()):
         yield
+
+
+class TestPdfDownloadPreference:
+    """Browser._ensure_pdf_download_preference against a real directory."""
+
+    def test_creates_preferences_with_pdf_external(self, tmp_path):
+        import json
+        _ORIG_ENSURE_PDF(tmp_path)
+        prefs = json.loads((tmp_path / "Default" / "Preferences").read_text(encoding="utf-8"))
+        assert prefs["plugins"]["always_open_pdf_externally"] is True
+
+    def test_preserves_existing_preferences(self, tmp_path):
+        import json
+        p = tmp_path / "Default" / "Preferences"
+        p.parent.mkdir(parents=True)
+        p.write_text(json.dumps({"profile": {"name": "x"}, "plugins": {"other": 1}}), encoding="utf-8")
+        _ORIG_ENSURE_PDF(tmp_path)
+        prefs = json.loads(p.read_text(encoding="utf-8"))
+        assert prefs["profile"] == {"name": "x"}
+        assert prefs["plugins"] == {"other": 1, "always_open_pdf_externally": True}
+
+    def test_recovers_from_corrupt_preferences(self, tmp_path):
+        import json
+        p = tmp_path / "Default" / "Preferences"
+        p.parent.mkdir(parents=True)
+        p.write_text("{not json", encoding="utf-8")
+        _ORIG_ENSURE_PDF(tmp_path)
+        assert json.loads(p.read_text(encoding="utf-8"))["plugins"]["always_open_pdf_externally"] is True
 
 
 class TestBrowserInitialization:

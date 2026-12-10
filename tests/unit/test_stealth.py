@@ -625,3 +625,59 @@ class TestPlaywrightDisabledFeatures:
         with caplog.at_level(logging.WARNING, logger=_stealth_module.__name__):
             assert _stealth_module._get_playwright_disabled_features() == []
         assert "disable-features" in caplog.text
+
+
+class TestWorkerWrapperScript:
+    """R3 worker wrapper: shape of the generated init script.
+
+    Real-browser behaviour (every worker kind still runs, stealth runs first)
+    is covered by tests/integration/test_stealth_workers.py.
+    """
+
+    def _script(self) -> str:
+        return StealthArgsBuilder(StealthConfig()).get_init_script()
+
+    def test_module_workers_use_ordered_static_imports_not_import_scripts(self):
+        script = self._script()
+        assert "options.type === 'module'" in script
+        assert "'import ' + JSON.stringify(_bridgicStealthModuleURL)" in script
+
+    def test_worker_urls_are_resolved_to_absolute_before_wrapping(self):
+        assert "new URL(String(scriptURL), location.href).href" in self._script()
+
+    def test_service_worker_register_is_not_wrapped(self):
+        """blob: service worker scripts are always rejected by browsers."""
+        assert "navigator.serviceWorker.register =" not in self._script()
+
+    def test_object_url_patches_are_disguised_as_native(self):
+        script = self._script()
+        assert "}, 'createObjectURL');" in script
+        assert "}, 'revokeObjectURL');" in script
+
+    def test_worker_stealth_body_is_substituted(self):
+        script = self._script()
+        assert '"__BRIDGIC_WORKER_STEALTH__"' not in script  # the literal, not the comment
+        assert "__BRIDGIC_WORKER_LANGS__" not in script
+
+
+class TestWorkerWrapPolicyAndUA:
+    """Wrap only blob:/data: workers; UA consistency for shared/service workers."""
+
+    def test_only_blob_and_data_workers_are_wrapped(self):
+        script = StealthArgsBuilder(StealthConfig()).get_init_script()
+        assert "return u.startsWith('blob:') || u.startsWith('data:');" in script
+        # Same-origin URL workers used to be wrapped too, which broke their
+        # relative fetch/XHR/importScripts (base URL became blob:).
+        assert "parsed.origin === location.origin" not in script
+
+    def test_worker_body_cleans_headless_ua_and_pins_user_agent_data(self):
+        body = StealthArgsBuilder(StealthConfig()).get_worker_init_script()
+        assert "indexOf('HeadlessChrome') !== -1" in body
+        assert "Object.defineProperty(navigator, 'userAgentData'" in body
+        assert "getHighEntropyValues" in body
+
+    def test_ua_metadata_full_version_list_matches_brands(self):
+        from bridgic.browser.session._stealth import build_ua_metadata
+        meta = build_ua_metadata("156.0.8078.4")
+        assert [b["brand"] for b in meta["fullVersionList"]] == [b["brand"] for b in meta["brands"]]
+        assert meta["fullVersionList"][0] == {"brand": "Google Chrome", "version": "156.0.8078.4"}

@@ -64,7 +64,7 @@ Chrome's built-in PDF viewer is disabled before launch via `plugins.always_open_
 
 ### Print interception (always-on)
 
-`window.print()` calls from the top frame are intercepted via `context.expose_binding` + `context.add_init_script`. When triggered, `page.pdf()` is called and the result is appended to `browser.downloaded_files` with `file_type="pdf"`:
+`window.print()` calls from the top frame are intercepted via a top-frame-only `context.add_init_script` that signals bridgic through a console message (no binding is exposed to any frame). When triggered, `page.pdf()` is called and the result is appended to `browser.downloaded_files` with `file_type="pdf"`:
 
 ```python
 page = await browser.get_current_page()

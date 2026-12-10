@@ -377,7 +377,7 @@ Function.prototype.toString = _mkNative(function toString() {
 - `Notification.permission` → guarded: only patched if `Notification` exists and its permission is `'denied'`; returns `'default'`
 - `navigator.plugins` / `navigator.mimeTypes` **prototype identity** (R2): after the array is built, `Object.setPrototypeOf(_pluginList, PluginArray.prototype)` and `_plugins.forEach(p => Object.setPrototypeOf(p, Plugin.prototype))` (same for `MimeTypeArray` / `MimeType`). Without this, `Object.getPrototypeOf(navigator.plugins).constructor.name === 'Array'` and `navigator.plugins instanceof PluginArray` is `false` — sannysoft and incolumitas both probe these.
 - `navigator.webdriver` **deleted from `Navigator.prototype`** (R4 + R6): when `Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver')` returns a `configurable: true` descriptor (the typical case under Web IDL §3.7.6), we `delete Navigator.prototype.webdriver` outright — matching the state real Chrome reaches with `--disable-blink-features=AutomationControlled` working correctly. After the delete: `'webdriver' in navigator === false`, `navigator.webdriver === undefined`, `Object.keys(navigator)` excludes it. Fallbacks: non-configurable descriptor → undefined-getter with `enumerable: false`; sub-frame edge case where the property is on the instance not the prototype → undefined-getter on instance.
-- **`Worker` / `SharedWorker` / `navigator.serviceWorker.register` constructor wrap** (R3): top-frame-only (gated by `if (window === window.top)`). Each new worker's `scriptURL` is wrapped via:
+- **`Worker` / `SharedWorker` constructor wrap** (R3): top-frame-only (gated by `if (window === window.top)`). Each new `blob:` / `data:` worker's `scriptURL` is wrapped via:
   ```javascript
   const wrapper = "<inlined worker stealth body>;importScripts(<originalURL>);";
   return new OrigWorker(URL.createObjectURL(new Blob([wrapper])), options);
@@ -502,13 +502,14 @@ detector code (sync):           bridgic (async):
 The constructor wrap fixes the race by injecting our patch at *worker construction* time, not after spawn. The wrap detects string/URL `scriptURL` and replaces it with a blob URL whose first instruction is our stealth body, followed by `importScripts(originalURL)`:
 
 ```
-new Worker(externalURL)
+new Worker(blobOrDataURL)
    │
    ▼
 construct trap intercepts
    │
    ▼
-build wrapper = `<stealth body>;importScripts("<externalURL>");`
+build wrapper = `<stealth body>;importScripts("<url>");`   (classic)
+             or `import "<stealth blob>";import "<url>";`  (module)
    │
    ▼
 new Worker(URL.createObjectURL(new Blob([wrapper])))
@@ -522,19 +523,22 @@ then importScripts the original code → detector runs on patched values
 
 The wrap is gated by both `self._headless` (R1/R3 mode gate) **and** `if (window === window.top)` (so even if the main script accidentally runs in an iframe, the wrap doesn't). Falls through transparently on non-string `scriptURL` or any throw.
 
-**Same-origin filter** (added after a reCAPTCHA v3 regression). The wrap only intercepts `blob:`, `data:`, and same-origin `scriptURL`s. Cross-origin URLs (e.g. `https://www.gstatic.com/recaptcha/...js`) pass through to the original `Worker` constructor unchanged.
+**Module workers.** A `type: "module"` worker cannot call `importScripts`, so its wrapper is `import "<stealth blob>"; import "<target>";` - static imports evaluate in order, so stealth still runs first, and the target's own relative imports resolve against its real URL. Before this, every module worker (e.g. pdf.js 4's `pdf.worker.mjs`) died under stealth and pdf.js fell back to a main-thread "fake worker".
 
-Why this is necessary: our wrapper does `importScripts(originalURL)` from inside a same-origin blob worker. For a cross-origin `originalURL` this fails CORS unless the cross-origin host serves `Access-Control-Allow-Origin: *` — most don't. A failed `importScripts` silently kills the worker, so any library that depends on a token / message from that worker hangs forever (reCAPTCHA v3's `grecaptcha.execute()` Promise never resolves, observed during headless verification).
+**Revoked blob URLs.** Libraries commonly revoke the URL right after `new Worker(url)` (Vite inline workers do), while the wrapper only fetches it later, from inside the worker. `URL.createObjectURL` / `revokeObjectURL` are patched (via `_mkNative`) to keep a `blob URL -> Blob` map until revocation; the wrapper copies the Blob into its own URL at construct time. Wrapper URLs are cached per (script, type), which also keeps `SharedWorker` instances shared.
 
-Coverage cost is zero in practice: detector libraries (`incolumitas`, `fpscanner`, etc.) all build workers from inline `URL.createObjectURL(new Blob([code]))` — which is `blob:` and same-origin — so the filter still wraps everything we care about for fingerprint defense.
+**Only `blob:` / `data:` scripts are wrapped.** Wrapping a worker loaded from a real URL makes its base URL and `self.location` the wrapper's `blob:`, which breaks every relative path inside it (`fetch('/api')`, XHR, `importScripts('x.js')`) and exposes a `blob:` location. Cross-origin URLs additionally fail CORS (`importScripts(crossOriginURL)` - reCAPTCHA v3's `grecaptcha.execute()` hung forever). URL-loaded workers therefore run untouched and get the stealth body via post-start CDP injection (`_arm_worker_stealth`, `_arm_service_worker_stealth`), accepting that it is not first-line. Detector libraries (`incolumitas`, `fpscanner`, ...) build workers from inline `URL.createObjectURL(new Blob([code]))`, so they stay covered race-free.
+
+**Service workers are never wrapped**: browsers reject `blob:` service worker scripts outright ("The URL protocol of the script ... is not supported"), so the former `register` wrapper could only break registration.
 
 ```javascript
 const _bridgicWorkerWrapSafe = (scriptURL) => {
   try {
     const u = String(scriptURL);
-    if (u.startsWith('blob:') || u.startsWith('data:')) return true;
-    return new URL(u, location.href).origin === location.origin;
-  } catch (_) { return false; }
+    return u.startsWith('blob:') || u.startsWith('data:');
+  } catch (_) {
+    return false;
+  }
 };
 ```
 
@@ -552,14 +556,14 @@ Before `launch_persistent_context` is called, `Browser._ensure_pdf_download_pref
 
 `Browser._setup_print_intercept(context)` is called in `_start()` for all launch modes (CDP, persistent, ephemeral), after context creation:
 
-1. `context.expose_binding("__bridgicPrint__", self._handle_print_trigger)` — exposes an async Python handler callable from JS.
-2. `context.add_init_script(...)` — overrides `window.print` to call `window.__bridgicPrint__()`, gated to `window === window.top` so cross-origin challenge iframes (Cloudflare Turnstile etc.) keep their native `window.print`.
+1. `context.add_init_script(...)` — overrides `window.print` with `function print() { console.debug(<token>) }`, gated to `window === window.top` so cross-origin challenge iframes (Cloudflare Turnstile etc.) keep their native `window.print`. `<token>` is `__bridgic_print__:<random hex>`, generated per `Browser`.
+2. `context.on("console", ...)` — when a `debug` message equals the token, schedules `_save_print_pdf(msg.page)`.
 
-`_handle_print_trigger` receives the Playwright `source` dict (contains `page`), calls `page.pdf(path=...)`, and appends a `DownloadedFile` with `file_type="pdf"` to `self._download_manager._downloaded_files` so agents find it via `browser.downloaded_files`.
+`_save_print_pdf` calls `page.pdf(path=...)` and appends a `DownloadedFile` with `file_type="pdf"` to `self._download_manager._downloaded_files` so agents find it via `browser.downloaded_files`.
 
-Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` is set; a `tempfile.mkstemp` path otherwise.
+Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` is set; a `tempfile.mkstemp` path otherwise (and with no `downloads_path` there is no DownloadManager to record it).
 
-**Iframe-safety**: `add_init_script` runs in all frames including cross-origin iframes. The `window === window.top` guard means the override only activates in the main frame. The `__bridgicPrint__` binding itself is injected into all frames by Playwright, but this is harmless — Cloudflare Turnstile does not probe for extra global functions.
+**Iframe-safety — why not `expose_binding`**: the first implementation used `context.expose_binding("__bridgicPrint__", ...)`. Playwright installs an exposed binding into **every** frame, including Cloudflare's cross-origin challenge iframe, and Cloudflare detects it: in headed mode the scrapingcourse.com managed challenge stopped clearing (0.1.0–0.1.1 regression; 0.0.5, which had no print intercept, cleared it in ~7s). Measured in isolation, binding-only failed 2/2 and the top-frame override alone passed 2/2. A console listener injects nothing into any frame. `add_init_script` itself still runs in all frames, but the script body is a no-op outside the top frame. `tests/integration/test_print_intercept.py` asserts no bridgic global appears in the top frame or a child frame.
 
 ## CLI Architecture — Detailed Implementation
 

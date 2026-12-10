@@ -14,6 +14,7 @@ Expectation: client waits up to 7 + 3 = 10s, daemon reports its own
 timeout around 7s.  stderr must NOT contain ``DAEMON_RESPONSE_TIMEOUT``.
 """
 
+import json
 import os
 import shlex
 import shutil
@@ -65,9 +66,9 @@ def scaled_env() -> Iterator[dict]:
             "BRIDGIC_SOCKET": str(socket_path),
             "BRIDGIC_DAEMON_RESPONSE_TIMEOUT": "5",
             "BRIDGIC_DAEMON_RESPONSE_TIMEOUT_BUFFER": "3",
-            "BRIDGIC_BROWSER_JSON": (
-                f'{{"headless": true, "stealth": false, '
-                f'"user_data_dir": "{user_data}"}}'
+            # json.dumps: a hand-built string breaks on Windows paths.
+            "BRIDGIC_BROWSER_JSON": json.dumps(
+                {"headless": True, "stealth": False, "user_data_dir": str(user_data)}
             ),
         }
     finally:

@@ -2985,7 +2985,9 @@ class TestDispatchCdpReconnect:
 
         assert resp["success"] is False
         assert resp["error_code"] == "BROWSER_CLOSED"
-        assert browser.navigate_to.await_count == 2
+        # Known-disconnected browser: the dispatcher routes straight to the
+        # closed-browser path without running a handler that can only fail.
+        assert browser.navigate_to.await_count == 0
 
     async def test_cdp_browser_closed_reconnect_fails(self):
         browser = self._make_cdp_browser()
@@ -2998,7 +3000,7 @@ class TestDispatchCdpReconnect:
 
         assert resp["success"] is False
         assert resp["error_code"] == "BROWSER_CLOSED"
-        browser.navigate_to.assert_awaited_once()
+        browser.navigate_to.assert_not_awaited()  # known-disconnected: handler skipped
 
     async def test_cdp_close_command_no_reconnect(self):
         browser = self._make_cdp_browser()
@@ -3026,6 +3028,28 @@ class TestDispatchCdpReconnect:
             resp = await _dispatch(browser, "open", {"url": "x"})
         mock_reconnect.assert_not_called()
         assert resp["error_code"] == "BROWSER_CLOSED"
+        browser.navigate_to.assert_not_awaited()  # known-disconnected: handler skipped
+
+    async def test_cdp_dead_browser_after_page_heal_still_reconnects(self):
+        """Chrome's death fires page `close` before Playwright reports the
+        disconnect, so the page self-heal can leave `_page = None`. The handler
+        would then answer NO_ACTIVE_PAGE and never reach the reconnect branch.
+        The dispatcher must route a known-disconnected browser to reconnect."""
+        browser = self._make_cdp_browser()
+        browser._page = None  # healed away by the page-close listener
+        browser._browser.is_connected.return_value = False
+
+        async def _reconnect(b):
+            b._browser.is_connected.return_value = True  # fresh connection
+            b._page = MagicMock()
+            return True
+
+        browser.navigate_to = AsyncMock(return_value="Navigated")
+        with patch("bridgic.browser.cli._daemon._cdp_reconnect", new=AsyncMock(side_effect=_reconnect)):
+            resp = await _dispatch(browser, "open", {"url": "x"})
+
+        assert resp["success"] is True
+        assert resp["result"] == "Navigated"
         browser.navigate_to.assert_awaited_once()
 
     async def test_cdp_non_browser_closed_error_no_reconnect(self):
