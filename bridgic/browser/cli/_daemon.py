@@ -96,6 +96,66 @@ def _is_browser_closed_error(exc: BaseException) -> bool:
     return False
 
 
+# Commands that need the current page's renderer (its JavaScript main thread).
+# Only these are refused fast while the page is known to be stuck; tab
+# management, open/close, cookies, tracing and plain `wait` always run, so the
+# agent can recover (close-tab + open) or wait out a long script.
+_PAGE_COMMANDS = frozenset({
+    "back", "forward", "reload", "info", "snapshot", "click", "double_click",
+    "hover", "focus", "fill", "select", "check", "uncheck", "scroll_into_view",
+    "drag", "options", "upload", "fill_form", "press", "type_text", "key_down",
+    "key_up", "scroll", "mouse_move", "mouse_click", "mouse_drag", "mouse_down",
+    "mouse_up", "wait_element", "screenshot", "pdf", "verify_visible",
+    "verify_text", "verify_value", "verify_state", "verify_url", "verify_title",
+    "eval", "eval_on", "resize",
+})
+
+_PAGE_UNRESPONSIVE_HINT = (
+    "The page is not responding: its JavaScript is stuck (for example a script "
+    "or date picker in an endless loop), so every command on this tab will time "
+    "out. Close the tab with `close-tab`, then `open <url>` again - cookies and "
+    "login are kept. If the page only needs time, `wait` and retry."
+)
+
+
+def _looks_like_timeout(exc: BaseException) -> bool:
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    msg = str(getattr(exc, "message", "") or exc).lower()
+    return "timeout" in msg and "exceeded" in msg
+
+
+def _is_flagged_unresponsive(browser: "Browser") -> bool:
+    stuck = getattr(browser, "_unresponsive_page", None)
+    return stuck is not None and stuck is getattr(browser, "_page", None)
+
+
+async def _confirm_unresponsive(browser: "Browser") -> bool:
+    """Probe the current page; if it is stuck, remember it and return True."""
+    page = getattr(browser, "_page", None)
+    probe = getattr(browser, "_is_page_responsive", None)
+    if page is None or probe is None:
+        return False
+    try:
+        responsive = await probe()
+    except Exception:
+        return False
+    if responsive is False:
+        browser._unresponsive_page = page
+        logger.warning("[daemon] current page is unresponsive (JS main thread stuck)")
+        return True
+    return False
+
+
+def _page_unresponsive_response() -> Dict[str, Any]:
+    return _response(
+        success=False,
+        result=_PAGE_UNRESPONSIVE_HINT,
+        error_code="PAGE_UNRESPONSIVE",
+        meta={"retryable": False},
+    )
+
+
 class _BrowserDisconnectedError(Exception):
     """Raised by the dispatcher when the Playwright browser is known disconnected.
 
@@ -909,6 +969,13 @@ async def _dispatch_inner(browser: "Browser", command: str, args: Dict[str, Any]
                     await browser._ensure_live_page()
                 except Exception:
                     pass
+            # Fail fast while the current page is known to be stuck, instead
+            # of every page command waiting out its own 30s timeout. Re-probed
+            # each time, so a page that recovers is used normally again.
+            if command in _PAGE_COMMANDS and _is_flagged_unresponsive(browser):
+                if await _confirm_unresponsive(browser):
+                    return _page_unresponsive_response()
+                browser._unresponsive_page = None
             result = await handler(browser, args)
             return _response(
                 success=True,
@@ -948,6 +1015,8 @@ async def _dispatch_inner(browser: "Browser", command: str, args: Dict[str, Any]
                     result=_browser_closed_hint(cdp),
                     error_code="BROWSER_CLOSED",
                 )
+            if command in _PAGE_COMMANDS and _looks_like_timeout(exc) and await _confirm_unresponsive(browser):
+                return _page_unresponsive_response()
             return _response(
                 success=False,
                 result=exc.message,
@@ -981,6 +1050,8 @@ async def _dispatch_inner(browser: "Browser", command: str, args: Dict[str, Any]
                     result=_browser_closed_hint(cdp),
                     error_code="BROWSER_CLOSED",
                 )
+            if command in _PAGE_COMMANDS and _looks_like_timeout(exc) and await _confirm_unresponsive(browser):
+                return _page_unresponsive_response()
             logger.exception("[daemon] command=%s error", command)
             return _response(
                 success=False,

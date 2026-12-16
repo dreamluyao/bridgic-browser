@@ -3404,3 +3404,62 @@ class TestDaemonShutdownRejectionResponseShape:
         assert resp["error_code"] == "DAEMON_SHUTTING_DOWN"
         assert resp["meta"]["retryable"] is True
         assert "shutting down" in resp["result"].lower()
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stuck page (JS main thread in an endless loop): PAGE_UNRESPONSIVE
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestDispatchUnresponsivePage:
+    def _browser(self, responsive: bool):
+        b = make_browser()
+        b._unresponsive_page = None
+        b._is_page_responsive = AsyncMock(return_value=responsive)
+        return b
+
+    async def test_page_command_timeout_on_stuck_page_reports_unresponsive(self):
+        b = self._browser(responsive=False)
+        b.get_current_page_info = AsyncMock(
+            side_effect=OperationError("Failed: Page.screenshot: Timeout 30000ms exceeded.", code="OPERATION_FAILED"))
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "PAGE_UNRESPONSIVE"
+        assert "close-tab" in resp["result"]
+        assert b._unresponsive_page is b._page
+
+    async def test_timeout_on_responsive_page_keeps_original_error(self):
+        b = self._browser(responsive=True)
+        b.get_current_page_info = AsyncMock(
+            side_effect=OperationError("Locator.click: Timeout 10000ms exceeded.", code="OPERATION_FAILED"))
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "OPERATION_FAILED"
+        assert b._unresponsive_page is None
+
+    async def test_flagged_stuck_page_fails_fast_without_running_handler(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "PAGE_UNRESPONSIVE"
+        b.get_current_page_info.assert_not_awaited()
+
+    async def test_flag_cleared_when_page_recovers(self):
+        b = self._browser(responsive=True)
+        b._unresponsive_page = b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["success"] is True
+        assert b._unresponsive_page is None
+
+    async def test_tab_management_never_blocked(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = b._page
+        b.get_tabs = AsyncMock(return_value="tabs")
+        resp = await _dispatch(b, "tabs", {})
+        assert resp["success"] is True
+        b._is_page_responsive.assert_not_awaited()
+
+    async def test_flag_ignored_after_switching_to_another_page(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = MagicMock(name="old_stuck_page")  # not b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["success"] is True

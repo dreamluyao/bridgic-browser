@@ -121,6 +121,21 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SNAPSHOT_LIMIT = 10000
 
 
+async def _detach_cdp_session(session: Any, timeout: float = 2.0) -> None:
+    """Best-effort, bounded CDPSession.detach().
+
+    On a page whose JavaScript is stuck (e.g. an endless loop), detach can
+    block forever - that alone turned a 5s-bounded `info` into a 90s client
+    timeout. Errors and timeouts are swallowed: every caller only detaches
+    to release the session.
+    """
+    try:
+        await asyncio.wait_for(session.detach(), timeout=timeout)
+    except Exception:
+        pass
+
+
+
 _DEFAULT_VIDEO_WIDTH = 1280
 _DEFAULT_VIDEO_HEIGHT = 720
 """Fallback video recording dimensions used when both CDP
@@ -1392,7 +1407,7 @@ class Browser:
         finally:
             if owns_session:
                 with suppress(Exception):
-                    await session.detach()
+                    await _detach_cdp_session(session)
         return ok
 
     def _effective_cdp_downloads_path(
@@ -1894,7 +1909,7 @@ class Browser:
                         else:
                             # Override failed — release the session.
                             with suppress(Exception):
-                                await self._cdp_download_session.detach()
+                                await _detach_cdp_session(self._cdp_download_session)
                             self._cdp_download_session = None
 
                 # Download manager attachment strategy (CDP):
@@ -2533,7 +2548,7 @@ class Browser:
             # make sure we still release it here.
             if self._cdp_download_session is not None:
                 with suppress(Exception):
-                    await self._cdp_download_session.detach()
+                    await _detach_cdp_session(self._cdp_download_session)
                 self._cdp_download_session = None
 
         # Close every page in parallel before tearing down the context.
@@ -3001,7 +3016,7 @@ class Browser:
         finally:
             if session:
                 try:
-                    await session.detach()
+                    await _detach_cdp_session(session)
                 except Exception:
                     pass
         # Wait for page to reach domcontentloaded; ignore timeout (navigation may
@@ -3047,7 +3062,7 @@ class Browser:
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
         # Same hang outside CDP-borrowed mode for a tab that never got a
@@ -3061,6 +3076,47 @@ class Browser:
                 "document context?); using URL instead", _timeouts.PAGE_TITLE_S,
             )
             return page.url
+
+    async def _is_page_responsive(self, page: Optional[Page] = None, timeout: float = 2.0) -> bool:
+        """False only if *page*'s main thread did not answer a trivial eval in time.
+
+        A page whose JavaScript is stuck (e.g. an endless loop in a date
+        picker's input handler) blocks every renderer-side call: snapshot,
+        screenshot, fill, reload all wait out their 30s timeouts. Asks the
+        page `1` over a fresh CDP session (no Playwright context tracking).
+        Any error other than a timeout returns True - only a confirmed
+        silence counts as unresponsive.
+        """
+        page = page or self._page
+        if page is None or self._context is None:
+            return True
+        try:
+            if page.is_closed():
+                return True
+        except Exception:
+            return True
+        session = None
+        try:
+            session = await asyncio.wait_for(self._context.new_cdp_session(page), timeout=timeout)
+            await asyncio.wait_for(
+                session.send("Runtime.evaluate", {"expression": "1", "returnByValue": True}),
+                timeout=timeout,
+            )
+            return True
+        except asyncio.TimeoutError:
+            return False
+        except Exception:
+            return True
+        finally:
+            if session is not None:
+                # Don't make the caller wait: on a stuck page the detach
+                # itself can take the full bounded timeout.
+                try:
+                    task = asyncio.create_task(_detach_cdp_session(session))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                except Exception:
+                    pass
 
     async def get_page_desc(self, page: Optional[Page] = None) -> Optional[PageDesc]:
         if not page:
@@ -3625,7 +3681,7 @@ class Browser:
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
 
@@ -5057,7 +5113,7 @@ Before you return the element ref, reason about the state and elements for a sen
                 finally:
                     if session:
                         try:
-                            await session.detach()
+                            await _detach_cdp_session(session)
                         except Exception:
                             pass
             else:
@@ -5443,7 +5499,7 @@ Before you return the element ref, reason about the state and elements for a sen
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
             return False
@@ -6864,7 +6920,7 @@ Before you return the element ref, reason about the state and elements for a sen
                                 finally:
                                     if session:
                                         try:
-                                            await session.detach()
+                                            await _detach_cdp_session(session)
                                         except Exception:
                                             pass
                             else:
@@ -8377,7 +8433,7 @@ Before you return the element ref, reason about the state and elements for a sen
                                 _skipped_ls_items.append(f"{origin}/{name}")
                 finally:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
             elif origins_with_ls:
@@ -9318,7 +9374,7 @@ Before you return the element ref, reason about the state and elements for a sen
                 )
             finally:
                 try:
-                    await _session.detach()
+                    await _detach_cdp_session(_session)
                 except Exception:
                     pass
             # Use cssVisualViewport (not cssLayoutViewport) because it
