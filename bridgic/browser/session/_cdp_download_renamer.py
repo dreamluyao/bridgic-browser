@@ -130,12 +130,26 @@ class CdpDownloadRenamer:
     mutation happens in the same thread, no locking required.
     """
 
-    def __init__(self, default_dir: Path) -> None:
+    def __init__(self, default_dir: Path, on_event: Optional[Callable[..., None]] = None) -> None:
         self._default_dir: Path = Path(default_dir)
         self._pending: Dict[str, _Pending] = {}
         self._session: Optional[Any] = None  # playwright CDPSession
         self._handlers: Dict[str, Callable[[dict], None]] = {}
         self._attached: bool = False
+        # Optional status hook: on_event(kind, guid, **info) with kind in
+        # "begin" (url, file_name, path), "progress" (received, total),
+        # "completed" (path, size), "canceled". Lets the Browser keep a
+        # download list in CDP-borrowed mode, where Playwright's own download
+        # events never fire.
+        self._on_event = on_event
+
+    def _emit(self, kind: str, guid: str, **info: Any) -> None:
+        if self._on_event is None:
+            return
+        try:
+            self._on_event(kind, guid, **info)
+        except Exception:
+            logger.debug("[CdpDownloadRenamer] on_event hook failed", exc_info=True)
 
     @property
     def default_dir(self) -> Path:
@@ -208,20 +222,39 @@ class CdpDownloadRenamer:
             sanitized_name=sanitized,
             target_dir=self._default_dir,
         )
+        self._emit(
+            "begin", guid,
+            url=str(params.get("url") or ""),
+            file_name=sanitized,
+            suggested_filename=str(suggested),
+            path=str(self._default_dir / sanitized),
+        )
 
     def _on_progress(self, params: dict) -> None:
         state = params.get("state")
         guid = params.get("guid")
         if not isinstance(guid, str) or not guid:
             return
-        if state == "completed":
+        if state == "inProgress":
+            self._emit("progress", guid,
+                       received=params.get("receivedBytes"), total=params.get("totalBytes"))
+        elif state == "completed":
             pending = self._pending.pop(guid, None)
             if pending is None:
                 # Ghost completion — never saw the willBegin. Possible if
                 # bridgic attached after the download had already started.
                 return
-            self._finalize_rename(guid, pending)
+            final = self._finalize_rename(guid, pending)
+            size = None
+            try:
+                size = final.stat().st_size if final is not None else None
+            except OSError:
+                pass
+            self._emit("completed", guid, path=str(final) if final is not None else None, size=size)
         elif state == "canceled":
+            # Chrome reports both user cancellation and interrupted downloads
+            # (network error, disk full) as "canceled" over CDP.
+            self._emit("canceled", guid)
             self._pending.pop(guid, None)
             # Best-effort delete the GUID stub so we don't leak.
             for parent in {self._default_dir, *[p.target_dir for p in [self._pending.get(guid)] if p]}:
@@ -236,7 +269,8 @@ class CdpDownloadRenamer:
 
     # ---------- rename pipeline ----------
 
-    def _finalize_rename(self, guid: str, pending: _Pending) -> None:
+    def _finalize_rename(self, guid: str, pending: _Pending) -> Optional[Path]:
+        """Rename the GUID file; return where the file ended up (None if missing)."""
         src = pending.target_dir / guid
         if not src.exists():
             logger.warning(
@@ -244,7 +278,7 @@ class CdpDownloadRenamer:
                 "missing at %s (likely raced with user move)",
                 guid, src,
             )
-            return
+            return None
         desired = pending.target_dir / pending.sanitized_name
         final = _resolve_conflict(desired)
         try:
@@ -253,9 +287,11 @@ class CdpDownloadRenamer:
             logger.info(
                 "[CdpDownloadRenamer] %s → %s", guid[:8], final.name
             )
+            return final
         except OSError as exc:
             logger.warning(
                 "[CdpDownloadRenamer] could not rename %s → %s: %s "
                 "(file left at its GUID path)",
                 src, final, exc,
             )
+            return src

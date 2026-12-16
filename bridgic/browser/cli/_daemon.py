@@ -303,7 +303,8 @@ async def _handle_fill(browser: "Browser", args: Dict[str, Any]) -> str:
     text = args.get("text", "")
     submit = args.get("submit", False)
     return await browser.input_text_by_ref(
-        ref, text, submit=submit, is_secret=args.get("is_secret", False)
+        ref, text, submit=submit, is_secret=args.get("is_secret", False),
+        slowly=args.get("slowly", False), clear=args.get("clear", True),
     )
 
 
@@ -466,6 +467,10 @@ async def _handle_pdf(browser: "Browser", args: Dict[str, Any]) -> str:
     return await browser.save_pdf(filename=args.get("path"))
 
 
+async def _handle_downloads(browser: "Browser", _args: Dict[str, Any]) -> str:
+    return await browser.get_downloads()
+
+
 # ── Network ───────────────────────────────────────────────────────────────────
 
 async def _handle_network_start(browser: "Browser", _args: Dict[str, Any]) -> str:
@@ -480,6 +485,7 @@ async def _handle_network(browser: "Browser", args: Dict[str, Any]) -> str:
     return await browser.get_network_requests(
         include_static=args.get("include_static", False),
         clear=args.get("clear", True),
+        include_bodies=args.get("include_bodies", False),
     )
 
 
@@ -695,6 +701,7 @@ _HANDLERS = {
     # Capture
     "screenshot": _handle_screenshot,
     "pdf": _handle_pdf,
+    "downloads": _handle_downloads,
     # Network
     "network_start": _handle_network_start,
     "network_stop": _handle_network_stop,

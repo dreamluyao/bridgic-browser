@@ -579,7 +579,7 @@ Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` 
 - Signal handling uses `loop.add_signal_handler()` (asyncio-safe).
 
 ### Commands (`_commands.py`)
-- 68 Click commands in 15 sections via `SectionedGroup`.
+- 69 Click commands in 15 sections via `SectionedGroup`.
 - `scroll` uses `--dy`/`--dx` options (not positional) to support negative values.
 - `screenshot`/`pdf`/`upload`/`storage-save`/`storage-load`/`trace-stop` call `os.path.abspath()` on the client side before sending (daemon cwd may differ).
 - `snapshot` supports `-i`/`--interactive`, `-f/-F`/`--full-page/--no-full-page`, `-l`/`--limit` (default 10000), and `-s`/`--file` (overflow file path); it delegates to `browser.get_snapshot_text()`.

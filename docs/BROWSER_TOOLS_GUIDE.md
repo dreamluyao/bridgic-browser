@@ -14,7 +14,7 @@ This guide helps you choose the right tools for different browser automation sce
 | Keyboard | 4 | Keyboard typing and key state |
 | Mouse | 6 | Coordinate-based pointer control |
 | Wait | 2 | Time/text/selector waits; single-element readiness gate |
-| Capture | 2 | Screenshot and PDF |
+| Capture | 3 | Screenshot, PDF, and download status |
 | Network | 4 | Request capture and network idle waits |
 | Dialog | 3 | Alert/confirm/prompt handling |
 | Storage | 5 | Cookies and storage state |
@@ -445,7 +445,7 @@ builder = BrowserToolSetBuilder.for_categories(
 )
 tools = builder.build()["tool_specs"]
 
-# Full access (all 68 tools)
+# Full access (all 69 tools)
 builder = BrowserToolSetBuilder.for_categories(browser, ToolCategory.ALL)
 tools = builder.build()["tool_specs"]
 ```

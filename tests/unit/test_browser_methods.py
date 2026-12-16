@@ -22,7 +22,7 @@ EXPECTED_METHODS = [
     "scroll_element_into_view_by_ref",
     "mouse_move", "mouse_click", "mouse_drag", "mouse_down", "mouse_up", "mouse_wheel",
     "type_text", "key_down", "key_up", "fill_form",
-    "take_screenshot", "save_pdf",
+    "take_screenshot", "save_pdf", "get_downloads",
     "start_console_capture", "stop_console_capture", "get_console_messages",
     "start_network_capture", "stop_network_capture", "get_network_requests",
     "wait_for_network_idle",
@@ -81,6 +81,8 @@ def _make_browser_with_mock_page() -> tuple:
     browser._network_requests = {}
     browser._console_handlers = {}
     browser._network_handlers = {}
+    browser._network_extra_handlers = {}
+    browser._network_record_maps = {}
     browser._dialog_handlers = {}
     browser._tracing_state = {}
     browser._video_state = {}

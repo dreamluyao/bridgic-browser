@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-**Bridgic Browser** is an LLM-driven browser automation library built on Playwright with built-in stealth mode. It provides 68 browser tools organized into categories, an accessibility tree-based snapshot system, a stable element reference system (refs like "1f79fe5e", "8d4b03a9", …) designed for reliable AI agent interactions, and a `bridgic-browser` CLI tool backed by a persistent daemon.
+**Bridgic Browser** is an LLM-driven browser automation library built on Playwright with built-in stealth mode. It provides 69 browser tools organized into categories, an accessibility tree-based snapshot system, a stable element reference system (refs like "1f79fe5e", "8d4b03a9", …) designed for reliable AI agent interactions, and a `bridgic-browser` CLI tool backed by a persistent daemon.
 
 ## Commands
 
@@ -57,7 +57,7 @@ bridgic/browser/
 ├── _redact.py        # Log redaction helpers
 ├── errors.py         # Public BridgicBrowserError hierarchy
 ├── session/          # Core browser session
-│   ├── _browser.py        # Browser class – main entry point (all 68 tool methods live here)
+│   ├── _browser.py        # Browser class – main entry point (all 69 tool methods live here)
 │   ├── _browser_model.py  # Data models
 │   ├── _snapshot.py       # SnapshotGenerator + EnhancedSnapshot + RefData
 │   ├── _stealth.py        # StealthConfig + StealthArgsBuilder (50+ Chrome args)
@@ -67,12 +67,12 @@ bridgic/browser/
 │   ├── _launch.py         # launch-mode helpers (retriable_launch, etc.)
 │   ├── _locator_utils.py  # _click_checkable_target and other locator helpers
 │   └── _errors.py         # session-internal error types
-├── tools/            # 68 automation tools (all implemented in _browser.py)
+├── tools/            # 69 automation tools (all implemented in _browser.py)
 │   ├── _browser_tool_set_builder.py  # BrowserToolSetBuilder (category/name selection)
 │   └── _browser_tool_spec.py         # BrowserToolSpec (wraps tool for agents)
 └── cli/              # CLI tool (bridgic-browser command)
     ├── __init__.py    # Exports main()
-    ├── _commands.py   # Click command definitions (68 commands, SectionedGroup)
+    ├── _commands.py   # Click command definitions (69 commands, SectionedGroup)
     ├── _client.py     # Socket client: send_command(), ensure_daemon_running()
     ├── _daemon.py     # Daemon: asyncio Unix socket server + Browser instance
     └── _transport.py  # Unix-socket transport layer (used by client and daemon)
@@ -132,6 +132,10 @@ In non-CDP / CDP-owned modes the path is `self._downloads_path` only (CWD plumbi
 
 **L3 (pre-close)**: send `Browser.setDownloadBehavior(behavior="default")` over the page session, then detach renamer + session. Chrome reverts to its native prefs for any post-disconnect downloads on the user's tabs.
 
+#### Download status (`browser.downloads` / CLI `downloads`)
+
+Every download is recorded as a `DownloadedFile` **when it starts** and updated in place: `status` = `downloading` → `completed` | `failed` (`error` holds e.g. `net::ERR_CONNECTION_RESET`) | `canceled`; `path` is the final local path from the start. Sources: `DownloadManager._handle_download` (non-CDP / CDP-owned, its own `downloads` list), the `CdpDownloadRenamer(on_event=...)` hook → `Browser._on_cdp_download_event` (CDP-borrowed, where Playwright's download events never fire), and `_save_print_pdf` (`source="print"`, also without `downloads_path`). `Browser.downloads` merges them by `started_at`; `Browser.downloaded_files` = the completed ones (long-standing "finished files" contract kept; `DownloadManager.downloaded_files` still lists only its completed downloads plus print PDFs). `get_downloads()` / CLI `downloads` print the downloads folder first, then one `status=...; name=...; size=...; path=...; url=...` line each — so agents never have to search the file system.
+
 #### Filename preservation (CdpDownloadRenamer)
 
 `allowAndName` writes files as `<downloadPath>/<guid>` (e.g. `08d0c134-9231-478e-aca1-08b3e0ec1798`). `_cdp_download_renamer.py:CdpDownloadRenamer`:
@@ -159,7 +163,7 @@ agent-browser's `Some(session_id)` argument is the same trick — page-level CDP
 #### Caveats
 
 - **bridgic's tab gets the override; user's tabs keep their normal Chrome UX** (intentional — the page-session scope is bridgic's tab only). User-initiated downloads in their other tabs still go to their Chrome's configured directory and obey their "Ask where to save" pref. This is by design and matches the "I gave you full control of *my agent's* tab via `--cdp`" semantics — user's private workspace is untouched.
-- **DownloadManager is not attached in CDP-borrowed mode.** Chrome writes directly to the final path; Playwright's per-context `download` event doesn't fire when the file is routed away from `artifactsDir`. `wait_for_download()` is correspondingly **unsupported in CDP-borrowed mode** — use CDP-owned or non-CDP for that.
+- **DownloadManager is not attached in CDP-borrowed mode.** Chrome writes directly to the final path; Playwright's per-context `download` event doesn't fire when the file is routed away from `artifactsDir`. `wait_for_download()` is correspondingly **unsupported in CDP-borrowed mode** — use CDP-owned or non-CDP for that, or poll `browser.downloads` (fed by the renamer hook in this mode).
 - **The renamer is best-effort.** If a CDP event is missed or the OS rename fails (cross-FS, permission, etc.) the file stays at its GUID path with a warning logged. It never deletes content.
 - **`last_close_artifacts()`** exposes a `rescued_downloads` list when L2 actually moved anything.
 - **"Show in Folder"** in Chrome's download bubble is broken whenever `setDownloadBehavior(allowAndName, eventsEnabled=true)` is active. This is a Chromium bug (`#324282051`) affecting all CDP-using tools. See [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).

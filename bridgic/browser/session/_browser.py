@@ -14,7 +14,7 @@ import time
 from contextlib import suppress
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 if TYPE_CHECKING:
     try:
@@ -121,6 +121,30 @@ logger = logging.getLogger(__name__)
 _DEFAULT_SNAPSHOT_LIMIT = 10000
 
 
+# Network capture: response bodies are kept only for document / XHR / fetch
+# responses with a text-like content type, truncated to this many characters
+# (API responses are where values like transaction IDs come back).
+_NETWORK_BODY_MAX_CHARS = int(os.environ.get("BRIDGIC_NETWORK_BODY_MAX_CHARS", "20000"))
+_NETWORK_BODY_TYPES = frozenset({"document", "xhr", "fetch"})
+_TEXT_CONTENT_MARKERS = ("json", "text/", "xml", "javascript", "x-www-form-urlencoded")
+
+
+def _is_text_content_type(content_type: str) -> bool:
+    ct = (content_type or "").lower()
+    return any(marker in ct for marker in _TEXT_CONTENT_MARKERS)
+
+
+async def _capture_response_body(response: Any, rec: Dict[str, Any]) -> None:
+    """Attach a size-capped text body to a network-capture record."""
+    try:
+        body = await asyncio.wait_for(response.text(), timeout=10.0)
+    except Exception as e:
+        rec["response_body_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        return
+    rec["response_body_truncated"] = len(body) > _NETWORK_BODY_MAX_CHARS
+    rec["response_body"] = body[:_NETWORK_BODY_MAX_CHARS]
+
+
 async def _detach_cdp_session(session: Any, timeout: float = 2.0) -> None:
     """Best-effort, bounded CDPSession.detach().
 
@@ -133,7 +157,6 @@ async def _detach_cdp_session(session: Any, timeout: float = 2.0) -> None:
         await asyncio.wait_for(session.detach(), timeout=timeout)
     except Exception:
         pass
-
 
 
 _DEFAULT_VIDEO_WIDTH = 1280
@@ -590,6 +613,11 @@ class Browser:
         # double-swap the video/download handlers. `_close_page` adds the page
         # here for the duration of `await page.close()` so the listener defers.
         self._explicitly_closing: Set[Page] = set()
+        # Downloads not tracked by DownloadManager: CDP-borrowed downloads
+        # (renamer hook) and PDFs from intercepted window.print(). Merged
+        # with the manager's list by the `downloads` property.
+        self._extra_downloads: List[DownloadedFile] = []
+        self._cdp_download_records: Dict[str, DownloadedFile] = {}
         # Owned page -> monotonic time of its most recent Playwright
         # `download` event. When a `target=_blank` popup turns straight into a
         # download, Playwright fires that event on the *opener* (the popup is
@@ -711,6 +739,10 @@ class Browser:
         self._network_requests: Dict[str, List[Dict[str, Any]]] = {}
         self._console_handlers: Dict[str, Any] = {}
         self._network_handlers: Dict[str, Any] = {}
+        # page_key -> [(event, handler)] for the response / requestfailed
+        # listeners that accompany each request listener.
+        self._network_extra_handlers: Dict[str, List[Tuple[str, Any]]] = {}
+        self._network_record_maps: Dict[str, Dict[Any, Dict[str, Any]]] = {}
         self._dialog_handlers: Dict[str, Any] = {}
         # Context-scoped state (keyed by _get_context_key)
         self._tracing_state: Dict[str, bool] = {}
@@ -777,11 +809,57 @@ class Browser:
         return self._download_manager
 
     @property
-    def downloaded_files(self) -> List[DownloadedFile]:
-        """Get list of all downloaded files in this session."""
+    def downloads(self) -> List[DownloadedFile]:
+        """Every download this session, oldest first, each with a ``status``.
+
+        ``status`` is ``"downloading"``, ``"completed"``, ``"failed"`` (see
+        ``error``) or ``"canceled"``. Covers all download pipelines (Playwright
+        downloads, CDP-borrowed downloads) and PDFs saved by an intercepted
+        ``window.print()`` (``source="print"``).
+        """
+        records: List[DownloadedFile] = list(self._extra_downloads)
         if self._download_manager:
-            return self._download_manager.downloaded_files
-        return []
+            records.extend(self._download_manager.downloads)
+        return sorted(records, key=lambda d: d.started_at)
+
+    @property
+    def downloaded_files(self) -> List[DownloadedFile]:
+        """Completed downloads this session (see :attr:`downloads` for all statuses)."""
+        return [d for d in self.downloads if d.status == "completed"]
+
+    def _on_cdp_download_event(self, kind: str, guid: str, **info: Any) -> None:
+        """Keep :attr:`downloads` current in CDP-borrowed mode (renamer hook)."""
+        rec = self._cdp_download_records.get(guid)
+        if kind == "begin":
+            name = info.get("file_name") or "download"
+            rec = DownloadedFile(
+                url=info.get("url") or "",
+                path=info.get("path") or "",
+                file_name=name,
+                file_size=0,
+                file_type=DownloadManager._get_file_type(name),
+                suggested_filename=info.get("suggested_filename"),
+                status="downloading",
+            )
+            self._cdp_download_records[guid] = rec
+            self._extra_downloads.append(rec)
+        elif rec is None:
+            return
+        elif kind == "progress":
+            if isinstance(info.get("received"), (int, float)):
+                rec.file_size = int(info["received"])
+        elif kind == "completed":
+            rec.status = "completed"
+            if info.get("path"):
+                rec.path = info["path"]
+                rec.file_name = os.path.basename(info["path"])
+            if isinstance(info.get("size"), int):
+                rec.file_size = info["size"]
+            self._cdp_download_records.pop(guid, None)
+        elif kind == "canceled":
+            rec.status = "canceled"
+            rec.error = "canceled or interrupted (e.g. a network error) before it finished"
+            self._cdp_download_records.pop(guid, None)
 
     @property
     def headless(self) -> bool:
@@ -1288,29 +1366,41 @@ class Browser:
         """Called when the top frame's window.print() fires; saves the page as a PDF."""
 
         filename = f"print-{time.strftime('%Y%m%d-%H%M%S')}.pdf"
-        if self._downloads_path:
-            self._downloads_path.mkdir(parents=True, exist_ok=True)
-            save_path = self._downloads_path / filename
+        target_dir = self._downloads_path or (
+            getattr(self, "_current_cdp_download_path", None) if self._is_cdp_borrowed else None
+        )
+        if target_dir:
+            target_dir = Path(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            save_path = target_dir / filename
         else:
             fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bridgic-print-")
             os.close(fd)
             save_path = Path(tmp)
 
+        record = DownloadedFile(
+            url=page.url,
+            path=str(save_path),
+            file_name=save_path.name,
+            file_size=0,
+            file_type="pdf",
+            mime_type="application/pdf",
+            suggested_filename=filename,
+            status="downloading",
+            source="print",
+        )
+        self._extra_downloads.append(record)
         try:
             await page.pdf(path=str(save_path))
-            file_size = save_path.stat().st_size
-            logger.info(f"[print_intercept] saved print as PDF: {save_path} ({file_size} bytes)")
+            record.file_size = save_path.stat().st_size
+            record.status = "completed"
+            logger.info(f"[print_intercept] saved print as PDF: {save_path} ({record.file_size} bytes)")
             if self._download_manager is not None:
-                self._download_manager._downloaded_files.append(DownloadedFile(
-                    url=page.url,
-                    path=str(save_path),
-                    file_name=filename,
-                    file_size=file_size,
-                    file_type="pdf",
-                    mime_type="application/pdf",
-                    suggested_filename=filename,
-                ))
+                # Back-compat: callers reading the manager's own list directly.
+                self._download_manager._downloaded_files.append(record)
         except Exception as exc:
+            record.status = "failed"
+            record.error = f"page.pdf() failed: {str(exc)[:200]}"
             logger.warning(f"[print_intercept] page.pdf() failed: {exc}")
 
     async def _set_cdp_download_behavior(
@@ -1894,7 +1984,8 @@ class Browser:
                             self._current_cdp_download_path = take_over_path
                             try:
                                 self._cdp_download_renamer = CdpDownloadRenamer(
-                                    default_dir=take_over_path
+                                    default_dir=take_over_path,
+                                    on_event=self._on_cdp_download_event,
                                 )
                                 await self._cdp_download_renamer.attach(
                                     self._cdp_download_session
@@ -2217,13 +2308,11 @@ class Browser:
                     errors.append(f"console.remove_listener: {e}")
         self._console_messages.pop(page_key, None)
 
-        if page_key in self._network_handlers:
-            handler = self._network_handlers.pop(page_key)
-            try:
-                page.remove_listener("request", handler)
-            except Exception as e:
-                if errors is not None:
-                    errors.append(f"network.remove_listener: {e}")
+        try:
+            self._remove_network_listeners(page, page_key, strict=True)
+        except Exception as e:
+            if errors is not None:
+                errors.append(f"network.remove_listener: {e}")
         self._network_requests.pop(page_key, None)
 
         if page_key in self._dialog_handlers:
@@ -2797,6 +2886,8 @@ class Browser:
         self._network_requests.clear()
         self._console_handlers.clear()
         self._network_handlers.clear()
+        self._network_extra_handlers.clear()
+        self._network_record_maps.clear()
         self._dialog_handlers.clear()
         self._tracing_state.clear()
         self._video_state.clear()
@@ -7649,6 +7740,55 @@ Before you return the element ref, reason about the state and elements for a sen
             logger.error(f"[take_screenshot] {error_msg}")
             _raise_operation_error(error_msg)
 
+    async def get_downloads(self) -> str:
+        """List this session's downloads with their status and local path.
+
+        Use after clicking a download link (or after a page calls
+        ``window.print()``) to see whether the file arrived and where it is,
+        instead of searching the file system.
+
+        Returns
+        -------
+        str
+            First line: where downloads are saved. Then one line per download,
+            oldest first::
+
+                status=<downloading|completed|failed|canceled>; name=<file>; size=<bytes>; path=<local path>; url=<source>[; source=print][; error=<why>]
+
+            ``size`` is the bytes received so far while ``downloading``.
+            ``failed`` / ``canceled`` lines carry an ``error`` (e.g. a network
+            error). ``source=print`` marks a PDF saved by an intercepted
+            ``window.print()``.
+        """
+        if self._download_manager is not None:
+            folder = f"Downloads folder: {self._download_manager.downloads_path}"
+        elif self._is_cdp_borrowed:
+            path = getattr(self, "_current_cdp_download_path", None)
+            folder = f"Downloads folder: {path or self._effective_cdp_downloads_path()}"
+        else:
+            folder = (
+                "Downloads folder: not set - browser downloads are not saved or "
+                "tracked (pass downloads_path); printed PDFs go to a temp file"
+            )
+        records = self.downloads
+        if not records:
+            return f"{folder}\nNo downloads yet."
+        lines = [folder]
+        for d in records:
+            parts = [
+                f"status={d.status}",
+                f"name={d.file_name}",
+                f"size={d.file_size}",
+                f"path={d.path}",
+                f"url={d.url}",
+            ]
+            if d.source != "download":
+                parts.append(f"source={d.source}")
+            if d.error:
+                parts.append(f"error={d.error}")
+            lines.append("; ".join(parts))
+        return "\n".join(lines)
+
     async def save_pdf(
         self,
         filename: Optional[str] = None,
@@ -7956,27 +8096,62 @@ Before you return the element ref, reason about the state and elements for a sen
 
             page_key = _get_page_key(page)
 
-            if page_key in self._network_handlers:
-                try:
-                    page.remove_listener("request", self._network_handlers[page_key])
-                except Exception:
-                    pass
-
+            self._remove_network_listeners(page, page_key)
             self._network_requests[page_key] = []
+            # Request object -> its record, so the response / failure can be
+            # attached to the same entry (Playwright hands back the same
+            # Request object on response.request). Cleared together with the
+            # records on a consuming read, so it can't grow without bound.
+            records: Dict[Any, Dict[str, Any]] = {}
+            self._network_record_maps[page_key] = records
 
             def handle_request(request):
                 if page_key in self._network_requests:
-                    self._network_requests[page_key].append({
+                    rec = {
                         "url": request.url,
                         "method": request.method,
                         "resource_type": request.resource_type,
                         "headers": dict(request.headers) if request.headers else {},
                         # TODO: What should we do if the requested data volume is too large? Should we implement pagination?
                         "post_data": request.post_data if request.post_data else None,
-                    })
+                        "status": None,
+                    }
+                    self._network_requests[page_key].append(rec)
+                    records[request] = rec
+
+            def handle_response(response):
+                rec = records.get(response.request)
+                if rec is None:
+                    return
+                try:
+                    headers = dict(response.headers) if response.headers else {}
+                except Exception:
+                    headers = {}
+                rec["status"] = response.status
+                rec["status_text"] = response.status_text
+                rec["response_headers"] = headers
+                content_type = headers.get("content-type", "")
+                if rec["resource_type"] in _NETWORK_BODY_TYPES and _is_text_content_type(content_type):
+                    task = asyncio.create_task(_capture_response_body(response, rec))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+
+            def handle_request_failed(request):
+                rec = records.get(request)
+                if rec is not None:
+                    try:
+                        rec["failure"] = request.failure or "failed"
+                    except Exception:
+                        rec["failure"] = "failed"
 
             page.on("request", handle_request)
+            page.on("response", handle_response)
+            page.on("requestfailed", handle_request_failed)
             self._network_handlers[page_key] = handle_request
+            self._network_extra_handlers[page_key] = [
+                ("response", handle_response),
+                ("requestfailed", handle_request_failed),
+            ]
 
             result = "Network request capture started"
             logger.info(f"[start_network_capture] done {result}")
@@ -7987,6 +8162,23 @@ Before you return the element ref, reason about the state and elements for a sen
             error_msg = f"Failed to start network capture: {str(e)}"
             logger.error(f"[start_network_capture] {error_msg}")
             _raise_operation_error(error_msg)
+
+    def _remove_network_listeners(self, page: Any, page_key: str, strict: bool = False) -> None:
+        """Detach every network-capture listener registered for *page_key*."""
+        handlers: List[Tuple[str, Any]] = []
+        request_handler = self._network_handlers.pop(page_key, None)
+        if request_handler is not None:
+            handlers.append(("request", request_handler))
+        handlers.extend(self._network_extra_handlers.pop(page_key, []))
+        self._network_record_maps.pop(page_key, None)
+        first_error: Optional[Exception] = None
+        for event, handler in handlers:
+            try:
+                page.remove_listener(event, handler)
+            except Exception as e:
+                first_error = first_error or e
+        if strict and first_error is not None:
+            raise first_error
 
     async def stop_network_capture(self) -> str:
         """Stop capturing network requests and clean up resources.
@@ -8008,12 +8200,7 @@ Before you return the element ref, reason about the state and elements for a sen
             if page_key not in self._network_handlers:
                 _raise_state_error("No active network capture. Use network-start first.", code="NO_ACTIVE_CAPTURE")
 
-            try:
-                page.remove_listener("request", self._network_handlers[page_key])
-            except Exception:
-                pass
-            del self._network_handlers[page_key]
-
+            self._remove_network_listeners(page, page_key)
             self._network_requests.pop(page_key, None)
 
             result = "Network capture stopped"
@@ -8030,6 +8217,7 @@ Before you return the element ref, reason about the state and elements for a sen
         self,
         include_static: bool = False,
         clear: bool = True,
+        include_bodies: bool = False,
     ) -> str:
         """Get captured network requests.
 
@@ -8042,6 +8230,11 @@ Before you return the element ref, reason about the state and elements for a sen
         clear : bool, optional
             Whether to clear the captured buffer after retrieving. Default
             is True (consume-and-clear pattern).
+        include_bodies : bool, optional
+            Whether to include response bodies (``"response_body"``). Bodies
+            are captured for document / xhr / fetch responses with a text-like
+            content type and truncated to ``BRIDGIC_NETWORK_BODY_MAX_CHARS``
+            (default 20000) characters. Default False keeps the output small.
 
         Returns
         -------
@@ -8054,6 +8247,12 @@ Before you return the element ref, reason about the state and elements for a sen
               "document", "xhr", "fetch", "image", "stylesheet").
             - ``"headers"`` : dict — request headers.
             - ``"post_data"`` : str | null — request body for POST requests.
+            - ``"status"`` : int | null — HTTP status (null until a response
+              arrives); with it ``"status_text"`` and ``"response_headers"``.
+            - ``"failure"`` : str — present when the request failed (e.g.
+              ``net::ERR_CONNECTION_REFUSED``).
+            - ``"response_body"`` / ``"response_body_truncated"`` /
+              ``"response_body_error"`` — only with ``include_bodies=True``.
 
         Raises
         ------
@@ -8085,6 +8284,11 @@ Before you return the element ref, reason about the state and elements for a sen
 
             if clear and page_key in self._network_requests:
                 self._network_requests[page_key] = []
+                self._network_record_maps.get(page_key, {}).clear()
+
+            if not include_bodies:
+                body_keys = ("response_body", "response_body_truncated", "response_body_error")
+                requests = [{k: v for k, v in r.items() if k not in body_keys} for r in requests]
 
             result = json.dumps(requests, indent=2)
             logger.info(f"[get_network_requests] done count={len(requests)}")

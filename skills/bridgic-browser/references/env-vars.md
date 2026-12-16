@@ -19,6 +19,10 @@ Use this reference when the task needs environment variable behavior or login st
 | `BRIDGIC_CLICK_TIMEOUT` | SDK + CLI daemon | `10` | Hard ceiling (seconds) for a single `locator.click / dblclick / check / uncheck`. Caps Playwright's 30s retry loop so SPAs with sticky/animated headers don't block other CLI commands on the daemon. |
 | `BRIDGIC_FALLBACK_DISPATCH_TIMEOUT_MS` | SDK + CLI daemon | `2000` | Ceiling (milliseconds) for the `locator.dispatch_event` click fallback. Prevents continuously animating elements from saturating Playwright's 30s default and defeating `BRIDGIC_CLICK_TIMEOUT`. |
 | `BRIDGIC_CDP_PROBE_TIMEOUT` | CLI daemon | `1.5` | Per-probe TCP connect budget (seconds) for the CDP `/json/version` health check before reconnecting. |
+| `BRIDGIC_NETWORK_BODY_MAX_CHARS` | SDK + CLI daemon | `20000` | Maximum characters kept per response body in network capture (`network --bodies` / `get_network_requests(include_bodies=True)`); longer bodies are truncated and flagged `response_body_truncated`. |
+| `BRIDGIC_PAGE_TITLE_TIMEOUT` | SDK + CLI daemon | `5` | Seconds before a page-title read (e.g. in `tabs`) gives up and shows the URL instead — keeps a stuck page from hanging the command. |
+| `BRIDGIC_PASSWORD_CHECK_TIMEOUT_MS` | SDK + CLI daemon | `1000` | Per-textbox limit for the snapshot's password-field check, so a field removed mid-snapshot can't stall it for 30s. |
+| `BRIDGIC_DOWNLOAD_POPUP_CLOSE_GRACE` | SDK + CLI daemon | `2` | Seconds before bridgic closes a leftover popup tab that only existed to start a download (it is never made the active tab). Negative = never close. |
 | `SKIP_BROWSER_TESTS` | Tests | unset | If `1/true/yes`, skip browser tests. |
 
 ### Multi-Instance Isolation (`BRIDGIC_HOME`)

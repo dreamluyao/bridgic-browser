@@ -177,6 +177,7 @@ CLI_COMMAND_SAMPLE_ARGS: dict[str, list[str]] = {
     # Capture
     "screenshot": ["screenshot", "out.png"],
     "pdf": ["pdf", "out.pdf"],
+    "downloads": ["downloads"],
     # Network
     "network-start": ["network-start"],
     "network": ["network"],
@@ -620,7 +621,7 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hello"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hello", "submit": False, "is_secret": False},
+            {"ref": "e3", "text": "hello", "submit": False, "is_secret": False, "slowly": False, "clear": True},
             start_if_needed=False,
         )
 
@@ -628,7 +629,7 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hello", "--submit"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hello", "submit": True, "is_secret": False},
+            {"ref": "e3", "text": "hello", "submit": True, "is_secret": False, "slowly": False, "clear": True},
             start_if_needed=False,
         )
 
@@ -636,9 +637,21 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hunter2", "--secret"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hunter2", "submit": False, "is_secret": True},
+            {"ref": "e3", "text": "hunter2", "submit": False, "is_secret": True, "slowly": False, "clear": True},
             start_if_needed=False,
         )
+
+    def test_fill_slowly_no_clear(self):
+        _, sc = invoke(["fill", "@e3", "01/15/2026", "--slowly", "--no-clear"])
+        sc.assert_called_once_with(
+            "fill",
+            {"ref": "e3", "text": "01/15/2026", "submit": False, "is_secret": False, "slowly": True, "clear": False},
+            start_if_needed=False,
+        )
+
+    def test_network_bodies(self):
+        _, sc = invoke(["network", "--bodies"])
+        sc.assert_called_once_with("network", {"include_static": False, "clear": True, "include_bodies": True}, start_if_needed=False)
 
     def test_select(self):
         _, sc = invoke(["select", "@e7", "Option A"])
@@ -902,11 +915,11 @@ class TestCliCommandRouting:
 
     def test_network_defaults(self):
         _, sc = invoke(["network"])
-        sc.assert_called_once_with("network", {"include_static": False, "clear": True}, start_if_needed=False)
+        sc.assert_called_once_with("network", {"include_static": False, "clear": True, "include_bodies": False}, start_if_needed=False)
 
     def test_network_with_static(self):
         _, sc = invoke(["network", "--static"])
-        sc.assert_called_once_with("network", {"include_static": True, "clear": True}, start_if_needed=False)
+        sc.assert_called_once_with("network", {"include_static": True, "clear": True, "include_bodies": False}, start_if_needed=False)
 
     def test_wait_network_defaults(self):
         _, sc = invoke(["wait-network"])
@@ -1773,7 +1786,7 @@ class TestDaemonHandlers:
         browser.input_text_by_ref = AsyncMock(return_value="Input text 'hello'")
         result = await _handle_fill(browser, {"ref": "e3", "text": "hello"})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hello", submit=False, is_secret=False
+            "e3", "hello", submit=False, is_secret=False, slowly=False, clear=True
         )
         assert "hello" in result
 
@@ -1782,7 +1795,7 @@ class TestDaemonHandlers:
         browser.input_text_by_ref = AsyncMock(return_value="Input text 'hello'")
         await _handle_fill(browser, {"ref": "e3", "text": "hello", "submit": True})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hello", submit=True, is_secret=False
+            "e3", "hello", submit=True, is_secret=False, slowly=False, clear=True
         )
 
     async def test_handle_fill_forwards_is_secret(self):
@@ -1792,7 +1805,15 @@ class TestDaemonHandlers:
         )
         await _handle_fill(browser, {"ref": "e3", "text": "hunter2", "is_secret": True})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hunter2", submit=False, is_secret=True
+            "e3", "hunter2", submit=False, is_secret=True, slowly=False, clear=True
+        )
+
+    async def test_handle_fill_forwards_slowly_and_no_clear(self):
+        browser = make_browser()
+        browser.input_text_by_ref = AsyncMock(return_value="ok")
+        await _handle_fill(browser, {"ref": "e3", "text": "01/15/2026", "slowly": True, "clear": False})
+        browser.input_text_by_ref.assert_awaited_once_with(
+            "e3", "01/15/2026", submit=False, is_secret=False, slowly=True, clear=False
         )
 
     async def test_handle_screenshot_passes_full_page(self):
@@ -2000,7 +2021,15 @@ class TestDaemonHandlers:
         browser = make_browser()
         browser.get_network_requests = AsyncMock(return_value="GET /api")
         await _handle_network(browser, {"include_static": True, "clear": False})
-        browser.get_network_requests.assert_awaited_once_with(include_static=True, clear=False)
+        browser.get_network_requests.assert_awaited_once_with(
+            include_static=True, clear=False, include_bodies=False)
+
+    async def test_handle_network_bodies(self):
+        browser = make_browser()
+        browser.get_network_requests = AsyncMock(return_value="[]")
+        await _handle_network(browser, {"include_bodies": True})
+        browser.get_network_requests.assert_awaited_once_with(
+            include_static=False, clear=True, include_bodies=True)
 
     async def test_handle_dialog_setup(self):
         browser = make_browser()
@@ -3404,6 +3433,7 @@ class TestDaemonShutdownRejectionResponseShape:
         assert resp["error_code"] == "DAEMON_SHUTTING_DOWN"
         assert resp["meta"]["retryable"] is True
         assert "shutting down" in resp["result"].lower()
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Stuck page (JS main thread in an endless loop): PAGE_UNRESPONSIVE
