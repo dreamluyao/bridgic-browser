@@ -73,49 +73,80 @@ triggered by the CDP `setDownloadBehavior` command, not a bridgic-browser issue.
 
 ---
 
-## Stealth: TLS Fingerprint Cannot Be Matched in Headless Mode
+## Stealth: `bot.incolumitas.com` Reports `WEBDRIVER` as FAIL
 
 ### Symptom
 
-Sites that perform server-side TLS fingerprinting (JA3 / JA4 / Akamai) — most
-visibly `demo.fingerprint.com/web-scraping` — block requests from headless mode
-with messages like `Malicious bot detected, access denied.`, even with stealth
-fully enabled. The same site loads normally in headed mode.
+`bot.incolumitas.com` lists `"WEBDRIVER": "FAIL"` in both modes. Every other
+test on the page passes in headless mode.
 
 ### Root Cause
 
-bridgic's stealth layer operates at the **JavaScript + CDP layer** (navigator
-overrides, UA rewrite via `Emulation.setUserAgentOverride`, worker injection).
-TLS fingerprint is computed by the OS / Chromium TLS stack at TCP handshake
-time — **before any JS or CDP message can intervene**.
+Not a leak. The test fails any browser where the `webdriver` attribute
+exists, and a genuine, non-automated Chrome fails it too. Verified by
+launching system Chrome by hand with no automation flags and no CDP attached
+until after the page had run: `navigator.webdriver === false`,
+`'webdriver' in navigator === true`, and the result was `WEBDRIVER: FAIL`.
 
-Playwright's bundled "Chrome for Testing" Chromium binary has a slightly
-different CipherSuite ordering and HTTP/2 frame layout than real Chrome, so
-its TLS fingerprint does not match what server-side detectors expect from a
-real Chrome user.
+bridgic used to delete `Navigator.prototype.webdriver` to pass this test.
+That is a state no real Chrome is ever in, and Fingerprint Pro classifies it
+as a `webdriver` bot (`demo.fingerprint.com/web-scraping` blocked bridgic in
+both modes). bridgic now leaves the attribute as real Chrome has it
+(`--disable-blink-features=AutomationControlled` already makes it `false`).
 
 ### Workaround
 
-Use **headed mode** (`Browser(headless=False)` or `--headed` on the CLI). In
-headed mode bridgic auto-switches to the real system Chrome binary
-(`channel="chrome"`), whose TLS stack is identical to a normal Chrome user.
+None needed. Matching a real browser is the goal, not passing this test.
 
-### Verification
+---
 
-This was confirmed against `demo.fingerprint.com/web-scraping`:
+## Stealth: Headed Mode Reports an Empty Plugin List
 
-| Mode | Result |
-|---|---|
-| Headless (Playwright Chromium 143) | `Malicious bot detected, access denied.` |
-| Headed (system Chrome 147) | Flight data renders normally |
+### Symptom
 
-See the [Anti-Detection benchmark](../README.md#anti-detection) in the project
-README for the current benchmark matrix.
+In headed mode, `bot.sannysoft.com` flags `Plugins Length (Old)`,
+`Plugins is of type PluginArray` and `HEADCHR_PLUGINS`, and
+`bot.incolumitas.com` flags `pluginArray` / `pluginsLength`.
 
-### References
+### Root Cause
 
-- [JA3 fingerprinting](https://github.com/salesforce/ja3) — the canonical TLS
-  fingerprint algorithm used by Akamai, Cloudflare, and Fingerprint.com.
+bridgic writes `plugins.always_open_pdf_externally: true` to the profile so
+PDF links download instead of opening the built-in viewer. Chrome then
+reports `navigator.plugins.length === 0` and
+`navigator.pdfViewerEnabled === false`, the same as a real user who turned
+on "Download PDFs". Headed mode injects no JS patches (see the iframe-safety
+rule in CLAUDE.md), so the empty list stays visible.
+
+Headless mode fills in the standard five PDF Viewer entries when the list is
+empty. That conflicts with `pdfViewerEnabled === false`. Fingerprint Pro's
+tampering signal does not flag it, but a stricter detector could.
+
+### Workaround
+
+None in bridgic. Fingerprint Pro, browserscan and Cloudflare all pass in
+headed mode with the empty list.
+
+---
+
+## Stealth: Fingerprint Pro Reports `Developer Tools: Yes`
+
+### Symptom
+
+The Smart Signals table on `demo.fingerprint.com/playground` shows
+`Developer Tools: Yes` in both modes, while `Bot` and `Browser Tampering`
+show `Not detected` and the web-scraping demo passes.
+
+### Root Cause
+
+Playwright sends `Runtime.enable` on every page. Enabling that one CDP domain
+on a hand-launched Chrome is enough to set this signal. It does not affect
+the bot verdict: the same hand-launched Chrome with Playwright's whole
+per-page CDP init replayed (`Runtime`, `Network`, `Log`, focus emulation,
+worker auto-attach) still passes the web-scraping demo.
+
+### Workaround
+
+None without patching Playwright's driver so it doesn't send `Runtime.enable`.
 
 ---
 

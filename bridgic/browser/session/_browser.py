@@ -1719,45 +1719,6 @@ class Browser:
         except Exception:
             logger.debug("service worker stealth hook unavailable", exc_info=True)
 
-    def _arm_r6_webdriver_delete(self, page: "Page") -> None:
-        """R6: in headed mode, delete `Navigator.prototype.webdriver` from the
-        *main frame* so `'webdriver' in navigator` returns false.
-
-        The headless main init script already does this (see _stealth.py
-        webdriver section). Headed mode skips that script to keep cross-origin
-        Cloudflare iframes pristine.
-
-        We deliberately avoid `context.add_init_script` here because that runs
-        in every frame — including cross-origin Cloudflare Turnstile iframes.
-        Instead we `page.evaluate` on the main frame only (per-frame JS
-        execution context), and re-apply on every main-frame navigation since
-        each navigation creates a fresh JS context.
-        """
-        if not self.stealth_enabled or page is None or self._headless:
-            return
-        snippet = (
-            "(function () {"
-            " try {"
-            "  var d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');"
-            "  if (d && d.configurable) { delete Navigator.prototype.webdriver; }"
-            " } catch (_) {}"
-            "})();"
-        )
-
-        async def _apply() -> None:
-            try:
-                await page.evaluate(snippet)
-            except Exception:
-                logger.debug("R6 evaluate failed", exc_info=True)
-
-        asyncio.create_task(_apply())
-
-        def _on_nav(frame) -> None:
-            if frame == page.main_frame:
-                asyncio.create_task(_apply())
-
-        page.on("framenavigated", _on_nav)
-
     def _arm_secret_ref_invalidation(self, page: "Page") -> None:
         """Clear `_secret_marked_refs` on every main-frame navigation.
 
@@ -2111,13 +2072,6 @@ class Browser:
                     lambda p: self._arm_worker_stealth(p),
                 )
                 self._arm_service_worker_stealth(self._context)
-
-            # R6 — headed-only — delete `Navigator.prototype.webdriver` from the
-            # main frame on every navigation. Per-frame execution context, so
-            # cross-origin iframes are not affected.
-            if self.stealth_enabled and not self._headless:
-                self._arm_r6_webdriver_delete(self._page)
-                self._context.on("page", lambda p: self._arm_r6_webdriver_delete(p))
 
             # Anti devtools-detector: skip all debugger-statement pauses.
             # Playwright enables the Debugger domain internally; debugger
@@ -8587,7 +8541,7 @@ Before you return the element ref, reason about the state and elements for a sen
 
             context = page.context
 
-            with open(filename, "r") as f:
+            with open(filename, "r", encoding="utf-8") as f:
                 state = json.load(f)
 
             cookies = state.get("cookies", [])

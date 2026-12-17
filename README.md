@@ -199,15 +199,16 @@ for the architecture.
 
 #### Benchmark
 
-Last verified 2026-05-12 (Playwright Chromium 143 / system Chrome 147 on macOS).
+Last verified 2026-12-17 (Playwright 1.64 bundled Chromium 156 / system Chrome 159 on Windows 11),
+except where noted.
 
 | Site | bridgic Result |
 |---|---|
-| `bot.sannysoft.com` | 0 / 57 fail (both modes) |
-| `bot.incolumitas.com` | 0 fail (both modes) |
+| `demo.fingerprint.com/web-scraping` | Pass (both modes): `Bot: Not detected`, `Browser Tampering: Not detected` |
+| `bot.sannysoft.com` | 0 fail (headless); 3 plugin checks fail (headed, see [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-headed-mode-reports-an-empty-plugin-list)) |
+| `bot.incolumitas.com` | `WEBDRIVER` only (headless; genuine Chrome fails it too, see [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-botincolumitascom-reports-webdriver-as-fail)); + `pluginArray` / `pluginsLength` (headed) |
 | `browserscan.net/bot-detection` | 0 abnormal / 19 normal (both modes) |
-| `demo.fingerprint.com/web-scraping` | Pass (headed mode) |
-| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | score = 0.9 (both modes) |
+| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | score = 0.9 (both modes; last verified 2026-05-12) |
 
 #### Coverage
 
@@ -215,17 +216,21 @@ Last verified 2026-05-12 (Playwright Chromium 143 / system Chrome 147 on macOS).
 
 - **Anti-introspection foundation** — `Function.prototype.toString`
   interception defeats `.toString()` probes
-- **navigator** — `webdriver` (deleted from `Navigator.prototype` to match
-  `--disable-blink-features=AutomationControlled` semantics; `'webdriver' in
-  navigator` returns `false`), `plugins` & `mimeTypes` (with native
+- **Patch only what's wrong** — each patch checks the live value first and leaves
+  values that already match real Chrome alone, because a blanket override is a
+  tampering signal in its own right
+- **navigator** — `webdriver` (kept as real Chrome has it: `false`, attribute
+  present; only a `true` value is rewritten), `plugins` & `mimeTypes` (with native
   `PluginArray` / `MimeTypeArray` prototypes; `item(i)` truncates `i` to
   uint32 per Web IDL §3.2.4), `languages`, `deviceMemory`,
   `hardwareConcurrency`, `connection`, `permissions.query`
-- **window / document** — `chrome` (`runtime`/`csi`/`loadTimes`),
+- **window / document** — `chrome` (`loadTimes`/`csi`/`app` when missing),
   `outerWidth/Height`, `hasFocus`/`hidden`/`visibilityState`,
   `Notification.permission`
-- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER (replaces SwiftShader /
-  generic-vendor leaks)
+- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER (replaced as a pair, only for a
+  SwiftShader renderer)
+- **Launch flags** — Playwright's default `--disable-features` list is kept
+  except `MediaRouter`, whose absence the Presentation API exposes
 - **UA / Sec-CH-UA** (headless-only via CDP `Emulation.setUserAgentOverride`)
   — `navigator.userAgent`, `userAgentData.brands`
 - **Web Worker / SharedWorker / Service Worker** — main↔worker consistency for

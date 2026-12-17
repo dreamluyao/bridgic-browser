@@ -196,30 +196,32 @@ bridgic 内置工业级隐身层，在不依赖定制 Chromium 二进制、代�
 
 #### Benchmark
 
-最近一次验证：2026-05-12（Playwright Chromium 143 / 系统 Chrome 147，macOS）。
+最近一次验证：2026-12-17（Playwright 1.64 自带 Chromium 156 / 系统 Chrome 159，Windows 11），另有注明除外。
 
 | 站点 | bridgic 结果 |
 |---|---|
-| `bot.sannysoft.com` | 0 / 57 fail（两种模式） |
-| `bot.incolumitas.com` | 0 fail（两种模式） |
+| `demo.fingerprint.com/web-scraping` | 通过（两种模式）：`Bot: Not detected`、`Browser Tampering: Not detected` |
+| `bot.sannysoft.com` | 0 fail（无头）；有头模式 3 项 plugin 检查失败，见 [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-headed-mode-reports-an-empty-plugin-list) |
+| `bot.incolumitas.com` | 仅 `WEBDRIVER`（无头；真实 Chrome 同样失败，见 [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-botincolumitascom-reports-webdriver-as-fail)）；有头另加 `pluginArray` / `pluginsLength` |
 | `browserscan.net/bot-detection` | 0 abnormal / 19 normal（两种模式） |
-| `demo.fingerprint.com/web-scraping` | 通过（有头模式） |
-| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | 评分 = 0.9（两种模式） |
+| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | 评分 = 0.9（两种模式；最近验证于 2026-05-12） |
 
 #### 覆盖范围
 
 24+ 项检测向量，在 JS + CDP 层完成补丁：
 
 - **反内省基础设施** — `Function.prototype.toString` 拦截，挫败 `.toString()` 探测
-- **navigator** — `webdriver`（从 `Navigator.prototype` 上整体 delete，与
-  `--disable-blink-features=AutomationControlled` 语义一致；`'webdriver' in
-  navigator` 返回 `false`）、`plugins` 和 `mimeTypes`（继承原生
+- **只修正错误的值** — 每个补丁先检查实际值，已与真实 Chrome 一致的值保持不动；
+  无条件覆盖本身就是篡改信号
+- **navigator** — `webdriver`（保持真实 Chrome 的状态：值为 `false`、属性存在；
+  仅当值为 `true` 时改写）、`plugins` 和 `mimeTypes`（继承原生
   `PluginArray` / `MimeTypeArray` prototype；`item(i)` 按 Web IDL §3.2.4
   做 uint32 截断）、`languages`、`deviceMemory`、`hardwareConcurrency`、
   `connection`、`permissions.query`
-- **window / document** — `chrome`（完整 `runtime`/`csi`/`loadTimes`）、
+- **window / document** — `chrome`（缺失时补 `loadTimes`/`csi`/`app`）、
   `outerWidth/Height`、`hasFocus`/`hidden`/`visibilityState`、`Notification.permission`
-- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER（替换 SwiftShader / 通用厂商泄漏）
+- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER（仅当 renderer 为 SwiftShader 时成对替换）
+- **启动参数** — 保留 Playwright 默认的 `--disable-features` 列表，但去掉 `MediaRouter`（禁用后 Presentation API 的行为会暴露）
 - **UA / Sec-CH-UA**（无头模式独占，通过 CDP `Emulation.setUserAgentOverride`）
   — `navigator.userAgent`、`userAgentData.brands`
 - **Web Worker / SharedWorker / Service Worker**（通过构造器 wrap + `importScripts`

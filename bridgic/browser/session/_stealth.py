@@ -111,42 +111,37 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   }, 'toString');
 
   // ── navigator.webdriver ────────────────────────────────────────────────────
-  // Goal: match the state real Chrome reaches with --disable-blink-features=
-  // AutomationControlled — the descriptor is absent from Navigator.prototype
-  // entirely, so `'webdriver' in navigator` returns false AND the value is
-  // undefined.
+  // A real user's Chrome reports `navigator.webdriver === false` with the
+  // attribute still on Navigator.prototype (`'webdriver' in navigator` is
+  // true). --disable-blink-features=AutomationControlled, which bridgic always
+  // passes, already produces exactly that, so normally there is nothing to do.
   //
-  // Web IDL §3.7.6 defines interface attributes with `configurable: true`, so
-  // we can just delete the descriptor directly. Re-defining it with an
-  // undefined-getter (an earlier approach) leaves the descriptor in place —
-  // detectors using the `in` operator (fpscanner / incolumitas WEBDRIVER) then
-  // still see it as present, an internally inconsistent fingerprint that no
-  // real Chrome configuration produces.
-  const _wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
-  if (_wdDesc && _wdDesc.configurable) {
-    delete Navigator.prototype.webdriver;
-  } else if (_wdDesc) {
-    // Non-configurable descriptor (very old Chromium quirk): fall back to
-    // an undefined-getter with enumerable:false so at least Object.keys /
-    // for...in / JSON.stringify don't list it.
-    Object.defineProperty(Navigator.prototype, 'webdriver', {
-      get: _mkNative(function () { return undefined; }, ''),
-      configurable: true,
-      enumerable: false,
-    });
-  } else if (navigator.webdriver !== undefined) {
-    // Sub-frame edge case: descriptor not on prototype but value is non-undefined.
-    Object.defineProperty(navigator, 'webdriver', {
-      get: _mkNative(function () { return undefined; }, ''),
-      configurable: true,
-      enumerable: false,
-    });
+  // Never delete the attribute: no real Chrome lacks it, and Fingerprint Pro
+  // classifies the deletion as a `webdriver` bot. Only a `true` value (flag
+  // stripped by a custom launch) is rewritten - on the prototype, as `false`.
+  if (navigator.webdriver === true) {
+    const _wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+    if (_wdDesc && _wdDesc.configurable) {
+      Object.defineProperty(Navigator.prototype, 'webdriver', {
+        get: _mkNative(function () { return false; }, 'get webdriver'),
+        configurable: true,
+        enumerable: _wdDesc.enumerable,
+      });
+    }
   }
-  // else: property is already absent — safest to leave it alone
 
   // ── navigator.plugins / mimeTypes ─────────────────────────────────────────
-  // Headless Chrome exposes 0 plugins. Real Chrome has PDF Viewer entries.
+  // Real Chrome with its PDF viewer on lists the five PDF Viewer entries.
+  // bridgic turns the viewer off (always_open_pdf_externally, so PDFs
+  // download), which empties the list - a state real users with "Download
+  // PDFs" also have, but one that sannysoft / incolumitas flag. Fill it only
+  // when empty, never replacing a genuine list. Known trade-off: the fake list
+  // coexists with `navigator.pdfViewerEnabled === false`; Fingerprint Pro's
+  // tampering signal does not flag it (verified), whereas the blanket
+  // `window.chrome` / `languages` / `document` overrides this script used to
+  // apply did trip it (as a group; not bisected further).
   // Methods on plugin/mime objects are registered as native so .toString() checks pass.
+  if (navigator.plugins.length === 0) {
   const _makeMime = (type, suffixes, description) =>
     ({ type, suffixes, description, enabledPlugin: null });
 
@@ -213,6 +208,7 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
     get: _mkNative(function () { return _mimeList; }, ''),
     configurable: true,
   });
+  } // end plugins / mimeTypes
 
   // ── Worker / SharedWorker wrappers (R3) ─────────────────────────────────
   // page.on('worker') / page.on('serviceworker') are too late: detection libs
@@ -349,39 +345,44 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   // ── navigator.languages ───────────────────────────────────────────────────
   // __BRIDGIC_LANGS__ is replaced by get_init_script() based on the Browser locale setting.
   // Keeping navigator.languages[0] consistent with navigator.language avoids a detectable mismatch.
+  // --lang normally gets this right already; override only on a mismatch.
   try {
-    Object.defineProperty(navigator, 'languages', {
-      get: _mkNative(function () { return __BRIDGIC_LANGS__; }, ''),
-      configurable: true,
-    });
+    const _langs = __BRIDGIC_LANGS__;
+    if (JSON.stringify(Array.from(navigator.languages || [])) !== JSON.stringify(_langs)) {
+      Object.defineProperty(navigator, 'languages', {
+        get: _mkNative(function () { return _langs; }, ''),
+        configurable: true,
+      });
+    }
   } catch (_) {}
 
   // ── window.chrome ─────────────────────────────────────────────────────────
-  // Headless Chrome may have a missing or incomplete chrome object.
-  // Check all expected fields: a partial chrome (e.g. runtime present but csi/loadTimes absent)
-  // is equally detectable and must also be patched.
+  // Old headless Chrome may have a missing or incomplete chrome object.
+  // A real Chrome page has exactly `loadTimes`, `csi`, `app` (in that order);
+  // `chrome.runtime` only appears when an installed extension exposes itself
+  // to the page, so its absence is normal and must NOT trigger the patch -
+  // replacing a genuine chrome object with fakes is a tampering signal.
   // All methods are wrapped with _mkNative so .toString() checks see native code.
-  if (!window.chrome || !window.chrome.runtime || !window.chrome.csi || !window.chrome.loadTimes) {
+  if (!window.chrome || !window.chrome.csi || !window.chrome.loadTimes) {
     const _chrome = {
+      loadTimes: null,  // filled below; keeps real Chrome's key order
+      csi: null,
       app: {
         isInstalled:    false,
         getDetails:     _mkNative(function getDetails()     { return null; },            'getDetails'),
         getIsInstalled: _mkNative(function getIsInstalled() { return false; },           'getIsInstalled'),
         installState:   _mkNative(function installState()   { return 'not_installed'; }, 'installState'),
       },
-      runtime: {
-        connect:     _mkNative(function connect()     {}, 'connect'),
-        sendMessage: _mkNative(function sendMessage() {}, 'sendMessage'),
-      },
-      csi: _mkNative(function csi() {
+    };
+    _chrome.csi = _mkNative(function csi() {
         return {
           onloadT: Date.now(),
           pageT:   Date.now() - (performance.timeOrigin ?? performance.timing?.navigationStart ?? 0),
           startE:  Date.now() - 1000,
           tran:    15,
         };
-      }, 'csi'),
-      loadTimes: _mkNative(function loadTimes() {
+      }, 'csi');
+    _chrome.loadTimes = _mkNative(function loadTimes() {
         return {
           commitLoadTime:               Date.now() / 1000 - 1,
           connectionInfo:               'h2',
@@ -397,8 +398,7 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
           wasFetchedViaSpdy:            true,
           wasNpnNegotiated:             true,
         };
-      }, 'loadTimes'),
-    };
+      }, 'loadTimes');
     try {
       Object.defineProperty(window, 'chrome', {
         value: _chrome, writable: false, enumerable: true, configurable: false,
@@ -407,14 +407,20 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   }
 
   // ── navigator.permissions ─────────────────────────────────────────────────
-  // Headless returns 'denied' for notification queries without ever prompting;
-  // real Chrome returns 'default' (not yet asked).
+  // Some headless builds report Notification.permission 'denied' without ever
+  // prompting, while real Chrome has never been asked ('default', which the
+  // Permissions API spells 'prompt'). Only that state is patched (together
+  // with Notification.permission below); otherwise query() stays native.
   // Wrapped with _mkNative so permissions.query.toString() returns native code.
-  if (navigator.permissions && navigator.permissions.query) {
+  if (navigator.permissions && navigator.permissions.query
+      && window.Notification && Notification.permission === 'denied') {
     const _origQuery = navigator.permissions.query.bind(navigator.permissions);
     navigator.permissions.query = _mkNative(function query(params) {
       if (params && params.name === 'notifications') {
-        return Promise.resolve({ state: Notification.permission === 'denied' ? 'default' : Notification.permission, onchange: null });
+        return _origQuery(params).then((status) => {
+          try { Object.defineProperty(status, 'state', { get: _mkNative(function () { return 'prompt'; }, 'get state'), configurable: true }); } catch (_) {}
+          return status;
+        });
       }
       return _origQuery(params);
     }, 'query');
@@ -436,9 +442,16 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   // Headless: the tab is never the OS focus target → hasFocus() returns false,
   // visibilityState = 'hidden'. Cloudflare, DataDome and PerimeterX all probe
   // these to identify headless environments. Real tabs are visible and focused.
-  try { document.hasFocus = _mkNative(function hasFocus() { return true; }, 'hasFocus'); } catch (_) {}
-  try { Object.defineProperty(document, 'hidden',          { get: _mkNative(function () { return false;     }, ''), configurable: true }); } catch (_) {}
-  try { Object.defineProperty(document, 'visibilityState', { get: _mkNative(function () { return 'visible'; }, ''), configurable: true }); } catch (_) {}
+  // Playwright's focus emulation usually makes all three genuine already, and
+  // an override on `document` itself is visible as an own property, so patch
+  // only what is actually wrong when the page starts.
+  if (!document.hasFocus()) {
+    try { document.hasFocus = _mkNative(function hasFocus() { return true; }, 'hasFocus'); } catch (_) {}
+  }
+  if (document.visibilityState !== 'visible') {
+    try { Object.defineProperty(document, 'hidden',          { get: _mkNative(function () { return false;     }, ''), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(document, 'visibilityState', { get: _mkNative(function () { return 'visible'; }, ''), configurable: true }); } catch (_) {}
+  }
 
   // ── window.outerWidth / outerHeight ───────────────────────────────────────
   // Headless may set these to 0. With --headless=new the screen context option
@@ -488,17 +501,17 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
     const _patchWebGL = (Ctx) => {
       if (!Ctx) return;
       const _orig = Ctx.prototype.getParameter;
+      // Decide on the RENDERER only, and swap vendor + renderer as a pair. The
+      // vendor alone says nothing: real Chrome reports "Google Inc. (<GPU
+      // vendor>)" for every ANGLE GPU (e.g. "Google Inc. (Intel)" on Windows),
+      // and rewriting that while the genuine ANGLE renderer stays is exactly
+      // the mismatched pair anti-detect browsers get caught on.
       Ctx.prototype.getParameter = _mkNative(function getParameter(parameter) {
         const _val = _orig.call(this, parameter);
-        if (parameter === 37445) {                                    // UNMASKED_VENDOR_WEBGL
-          if (_val && (_val.includes('Google') || _val === '')) return 'Intel Inc.';
-          return _val;
-        }
-        if (parameter === 37446) {                                    // UNMASKED_RENDERER_WEBGL
-          if (_val && (_val.includes('SwiftShader') || _val === '')) return 'Intel Iris OpenGL Engine';
-          return _val;
-        }
-        return _val;
+        if (parameter !== 37445 && parameter !== 37446) return _val;  // UNMASKED_VENDOR/RENDERER_WEBGL
+        const _renderer = parameter === 37446 ? _val : _orig.call(this, 37446);
+        if (typeof _renderer !== 'string' || !_renderer.includes('SwiftShader')) return _val;
+        return parameter === 37445 ? 'Intel Inc.' : 'Intel Iris OpenGL Engine';
       }, 'getParameter');
     };
     _patchWebGL(window.WebGLRenderingContext);
@@ -663,17 +676,13 @@ _STEALTH_WORKER_SCRIPT: str = """
     const _patchWG = (Ctx) => {
       if (!Ctx) return;
       const _orig = Ctx.prototype.getParameter;
+      // Same rule as the main thread: decide on the renderer, swap as a pair.
       Ctx.prototype.getParameter = function getParameter(parameter) {
         const _val = _orig.call(this, parameter);
-        if (parameter === 37445) {
-          if (_val && (String(_val).indexOf('Google') !== -1 || _val === '')) return 'Intel Inc.';
-          return _val;
-        }
-        if (parameter === 37446) {
-          if (_val && (String(_val).indexOf('SwiftShader') !== -1 || _val === '')) return 'Intel Iris OpenGL Engine';
-          return _val;
-        }
-        return _val;
+        if (parameter !== 37445 && parameter !== 37446) return _val;
+        const _renderer = parameter === 37446 ? _val : _orig.call(this, 37446);
+        if (typeof _renderer !== 'string' || _renderer.indexOf('SwiftShader') === -1) return _val;
+        return parameter === 37445 ? 'Intel Inc.' : 'Intel Iris OpenGL Engine';
       };
     };
     if (typeof WebGLRenderingContext  !== 'undefined') _patchWG(WebGLRenderingContext);
@@ -821,7 +830,7 @@ CHROME_DISABLED_COMPONENTS: List[str] = [
     "ImprovedCookieControls",
     "LazyFrameLoading",
     "LensOverlay",
-    "MediaRouter",
+    # "MediaRouter" deliberately absent - see FINGERPRINT_VISIBLE_FEATURES.
     "PaintHolding",
     "ThirdPartyStoragePartitioning",
     "Translate",
@@ -843,6 +852,30 @@ CHROME_DISABLED_COMPONENTS: List[str] = [
     # of opening an in-browser viewer that the agent cannot interact with.
     "ChromePDF",
 ]
+
+# ========== Features that must stay enabled under stealth ==========
+# Disabling these changes behaviour a page can observe, and the change is itself
+# the signature of an automation launcher (Playwright disables all of them by
+# default), so they are stripped from the merged --disable-features flag in
+# every mode, whichever list they came from.
+#
+# - MediaRouter: without it the Presentation API answers differently -
+#   `new PresentationRequest(url).start()` rejects at once with
+#   "NotFoundError: No screens found." (real Chrome leaves it pending) and
+#   `.reconnect(id)` rejects with "Error joining route: No matching route"
+#   (real Chrome: "Route not found"). Fingerprint Pro's bot detection keys on
+#   it: with nothing but `--disable-features=MediaRouter` added, an otherwise
+#   untouched system Chrome is classified as `bad` bot
+#   (`chromium_automation`) and demo.fingerprint.com/web-scraping blocks it.
+FINGERPRINT_VISIBLE_FEATURES: frozenset = frozenset({"MediaRouter"})
+
+
+def _merge_disabled_features(*feature_lists: List[str]) -> List[str]:
+    """Merge --disable-features lists in order, dropping duplicates and
+    anything in FINGERPRINT_VISIBLE_FEATURES."""
+    merged = dict.fromkeys(f for features in feature_lists for f in features)
+    return [f for f in merged if f not in FINGERPRINT_VISIBLE_FEATURES]
+
 
 # ========== Chrome Default Args (browser-use/profile.py:118-186) ==========
 CHROME_STEALTH_ARGS: List[str] = [
@@ -1146,7 +1179,7 @@ class StealthArgsBuilder:
             # accidentally re-enable features that Playwright disables for stability
             # (e.g. AutoDeElevate, RenderDocument added in newer Playwright versions).
             pw_features = _get_playwright_disabled_features()
-            combined = list(dict.fromkeys(pw_features + list(CHROME_DISABLED_COMPONENTS)))
+            combined = _merge_disabled_features(pw_features, CHROME_DISABLED_COMPONENTS)
             args.append(f"--disable-features={','.join(combined)}")
         else:
             # Minimal stealth args for headed mode.
@@ -1164,7 +1197,7 @@ class StealthArgsBuilder:
             # stay disabled — without it, cross-origin OAuth iframes (Google login)
             # cannot access cookies, causing bot-detection failures.
             pw_features = _get_playwright_disabled_features()
-            combined = list(dict.fromkeys(pw_features + list(CHROME_DISABLED_COMPONENTS_HEADED)))
+            combined = _merge_disabled_features(pw_features, CHROME_DISABLED_COMPONENTS_HEADED)
             args.append(f"--disable-features={','.join(combined)}")
             # Set --lang from actual locale so it's consistent with navigator.language
             lang = locale.replace("_", "-") if locale else "en-US"
