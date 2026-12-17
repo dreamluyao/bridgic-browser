@@ -690,3 +690,52 @@ class TestOnScreencastFrame:
 
         # Frame was rejected; no padding, no cached frame.
         assert rec._last_frame is None
+
+
+# ---------------------------------------------------------------------------
+# Encoder selection: Playwright's bundled ffmpeg builds ship different codecs
+# ---------------------------------------------------------------------------
+
+_LEGEND = """Encoders:
+ V..... = Video
+ A..... = Audio
+ .F.... = Frame-level multithreading
+ ------
+ VF...D png                  PNG (Portable Network Graphics) image
+"""
+# Real `-encoders` tails of Playwright's ffmpeg-1013 (1.64) and ffmpeg-1011.
+_FFMPEG_1013 = _LEGEND + " V....D libvpx-vp9           libvpx VP9 (codec vp9)\n"
+_FFMPEG_1011 = _LEGEND + " V....D libvpx               libvpx VP8 (codec vp8)\n"
+
+
+def test_parse_encoders_skips_legend_lines():
+    from bridgic.browser.session._video_recorder import _parse_encoders
+    assert _parse_encoders(_FFMPEG_1013) == {"png", "libvpx-vp9"}
+
+
+def test_vp9_only_build_gets_vp9_args():
+    """Playwright 1.64's ffmpeg-1013 has no VP8: '-c:v vp8' made ffmpeg exit."""
+    from bridgic.browser.session._video_recorder import _choose_encoder_args, _parse_encoders
+    args = _choose_encoder_args(_parse_encoders(_FFMPEG_1013))
+    assert args[:2] == ["-c:v", "libvpx-vp9"]
+    assert "-row-mt" in args
+
+
+def test_vp8_only_build_keeps_vp8_args():
+    from bridgic.browser.session._video_recorder import _choose_encoder_args, _parse_encoders
+    assert _choose_encoder_args(_parse_encoders(_FFMPEG_1011))[:2] == ["-c:v", "vp8"]
+
+
+def test_vp9_preferred_when_both_available():
+    from bridgic.browser.session._video_recorder import _choose_encoder_args
+    assert _choose_encoder_args({"libvpx", "libvpx-vp9"})[:2] == ["-c:v", "libvpx-vp9"]
+
+
+@pytest.mark.asyncio
+async def test_encoder_probe_failure_falls_back_to_vp8_and_is_not_cached():
+    from bridgic.browser.session import _video_recorder as vr
+    vr._encoder_args_cache.clear()
+    with patch("asyncio.create_subprocess_exec", side_effect=OSError("boom")):
+        args = await vr._encoder_args_for("C:/nowhere/ffmpeg.exe")
+    assert args[:2] == ["-c:v", "vp8"]
+    assert "C:/nowhere/ffmpeg.exe" not in vr._encoder_args_cache

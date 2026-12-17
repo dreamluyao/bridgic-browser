@@ -73,49 +73,80 @@ triggered by the CDP `setDownloadBehavior` command, not a bridgic-browser issue.
 
 ---
 
-## Stealth: TLS Fingerprint Cannot Be Matched in Headless Mode
+## Stealth: `bot.incolumitas.com` Reports `WEBDRIVER` as FAIL
 
 ### Symptom
 
-Sites that perform server-side TLS fingerprinting (JA3 / JA4 / Akamai) — most
-visibly `demo.fingerprint.com/web-scraping` — block requests from headless mode
-with messages like `Malicious bot detected, access denied.`, even with stealth
-fully enabled. The same site loads normally in headed mode.
+`bot.incolumitas.com` lists `"WEBDRIVER": "FAIL"` in both modes. Every other
+test on the page passes in headless mode.
 
 ### Root Cause
 
-bridgic's stealth layer operates at the **JavaScript + CDP layer** (navigator
-overrides, UA rewrite via `Emulation.setUserAgentOverride`, worker injection).
-TLS fingerprint is computed by the OS / Chromium TLS stack at TCP handshake
-time — **before any JS or CDP message can intervene**.
+Not a leak. The test fails any browser where the `webdriver` attribute
+exists, and a genuine, non-automated Chrome fails it too. Verified by
+launching system Chrome by hand with no automation flags and no CDP attached
+until after the page had run: `navigator.webdriver === false`,
+`'webdriver' in navigator === true`, and the result was `WEBDRIVER: FAIL`.
 
-Playwright's bundled "Chrome for Testing" Chromium binary has a slightly
-different CipherSuite ordering and HTTP/2 frame layout than real Chrome, so
-its TLS fingerprint does not match what server-side detectors expect from a
-real Chrome user.
+bridgic used to delete `Navigator.prototype.webdriver` to pass this test.
+That is a state no real Chrome is ever in, and Fingerprint Pro classifies it
+as a `webdriver` bot (`demo.fingerprint.com/web-scraping` blocked bridgic in
+both modes). bridgic now leaves the attribute as real Chrome has it
+(`--disable-blink-features=AutomationControlled` already makes it `false`).
 
 ### Workaround
 
-Use **headed mode** (`Browser(headless=False)` or `--headed` on the CLI). In
-headed mode bridgic auto-switches to the real system Chrome binary
-(`channel="chrome"`), whose TLS stack is identical to a normal Chrome user.
+None needed. Matching a real browser is the goal, not passing this test.
 
-### Verification
+---
 
-This was confirmed against `demo.fingerprint.com/web-scraping`:
+## Stealth: Headed Mode Reports an Empty Plugin List
 
-| Mode | Result |
-|---|---|
-| Headless (Playwright Chromium 143) | `Malicious bot detected, access denied.` |
-| Headed (system Chrome 147) | Flight data renders normally |
+### Symptom
 
-See the [Anti-Detection benchmark](../README.md#anti-detection) in the project
-README for the current benchmark matrix.
+In headed mode, `bot.sannysoft.com` flags `Plugins Length (Old)`,
+`Plugins is of type PluginArray` and `HEADCHR_PLUGINS`, and
+`bot.incolumitas.com` flags `pluginArray` / `pluginsLength`.
 
-### References
+### Root Cause
 
-- [JA3 fingerprinting](https://github.com/salesforce/ja3) — the canonical TLS
-  fingerprint algorithm used by Akamai, Cloudflare, and Fingerprint.com.
+bridgic writes `plugins.always_open_pdf_externally: true` to the profile so
+PDF links download instead of opening the built-in viewer. Chrome then
+reports `navigator.plugins.length === 0` and
+`navigator.pdfViewerEnabled === false`, the same as a real user who turned
+on "Download PDFs". Headed mode injects no JS patches (see the iframe-safety
+rule in CLAUDE.md), so the empty list stays visible.
+
+Headless mode fills in the standard five PDF Viewer entries when the list is
+empty. That conflicts with `pdfViewerEnabled === false`. Fingerprint Pro's
+tampering signal does not flag it, but a stricter detector could.
+
+### Workaround
+
+None in bridgic. Fingerprint Pro, browserscan and Cloudflare all pass in
+headed mode with the empty list.
+
+---
+
+## Stealth: Fingerprint Pro Reports `Developer Tools: Yes`
+
+### Symptom
+
+The Smart Signals table on `demo.fingerprint.com/playground` shows
+`Developer Tools: Yes` in both modes, while `Bot` and `Browser Tampering`
+show `Not detected` and the web-scraping demo passes.
+
+### Root Cause
+
+Playwright sends `Runtime.enable` on every page. Enabling that one CDP domain
+on a hand-launched Chrome is enough to set this signal. It does not affect
+the bot verdict: the same hand-launched Chrome with Playwright's whole
+per-page CDP init replayed (`Runtime`, `Network`, `Log`, focus emulation,
+worker auto-attach) still passes the web-scraping demo.
+
+### Workaround
+
+None without patching Playwright's driver so it doesn't send `Runtime.enable`.
 
 ---
 
@@ -177,11 +208,13 @@ function rather than the native `Worker`. Code that does
 `Worker.toString().includes('[native code]')` will fail unless they call
 `Function.prototype.toString.call(Worker)` (which our `_mkNative` covers).
 
-More importantly, the script source passed to `new Worker(scriptURL)` is
-wrapped via `importScripts(scriptURL)` inside a generated blob URL — the
-worker's *initial source line* runs our stealth patches before any user code.
-Special-purpose workers that depend on synchronous behavior at the very first
-instruction may observe a tiny additional latency.
+More importantly, a `blob:` or `data:` script passed to `new Worker(...)` /
+`new SharedWorker(...)` is replaced by a generated blob wrapper that runs our
+stealth patches first and then the original script (`importScripts` for
+classic workers, ordered static `import`s for `type: "module"`). Inside such a
+worker `self.location` is the wrapper's blob URL, not the one the page created.
+`URL.createObjectURL` / `revokeObjectURL` are patched (disguised as native) so
+a blob URL revoked right after `new Worker` still loads.
 
 ### Root Cause
 
@@ -196,15 +229,32 @@ worker-stealth code *before* the worker's first instruction.
   and `if (window === window.top)` in the wrapped section).
 - Falls through transparently for non-string scriptURL or anything that throws
   during URL re-wrap.
-- **Same-origin filter** — to avoid breaking cross-origin workers (we observed
-  this with reCAPTCHA v3's worker on `gstatic.com`, which hung indefinitely
-  because our blob worker's `importScripts(crossOriginURL)` failed CORS), the
-  wrap is gated by origin: only `blob:`, `data:`, and same-origin `scriptURL`s
-  are wrapped. Cross-origin worker URLs are passed through to the original
-  `Worker` constructor unchanged. Cross-origin workers therefore do not
-  receive the worker stealth patch — but detector libraries always build
-  workers from inline `URL.createObjectURL(new Blob([code]))` (which is
-  `blob:` and same-origin), so the filter has no real coverage cost.
+- **Only `blob:` / `data:` scripts are wrapped** - the pattern detector
+  libraries use (`URL.createObjectURL(new Blob([code]))`). Workers loaded from
+  a real URL, same-origin or not, run untouched: wrapping them made their base
+  URL `blob:` and broke every relative path inside them (`fetch('/api')`, XHR,
+  `importScripts('x.js')`), and cross-origin ones failed CORS outright
+  (reCAPTCHA v3 hung). URL-loaded dedicated workers and service workers receive
+  the worker stealth body via post-start CDP injection instead, which is **not
+  guaranteed to run before their first line**.
+- **`navigator.serviceWorker.register` is never wrapped** - browsers reject
+  `blob:` service worker scripts.
+
+### Shared / service worker user agent
+
+Dedicated workers inherit the page's `Emulation.setUserAgentOverride` (R1);
+shared and service workers are separate targets and do not. The worker stealth
+body rewrites `navigator.userAgent`, `appVersion` and `userAgentData`
+(brands, `getHighEntropyValues`, `toJSON`) whenever they still say
+`HeadlessChrome`. Remaining gaps:
+
+- A **`SharedWorker` loaded from a URL** gets neither the wrapper nor a
+  Playwright worker event, so it still reports `HeadlessChrome` and Chromium's
+  default brands.
+- The **HTTP `User-Agent` header of a shared worker's own requests** still says
+  `HeadlessChrome` (not reachable from JS). Service worker requests send the
+  cleaned header.
+- Worker requests do not send `Sec-CH-UA` headers the way page requests do.
 
 ### Workaround
 
@@ -261,8 +311,22 @@ that take no secret - so it can wrap every tool call unconditionally.
 
 ---
 
-## Legacy Frameset Pages Return an Empty Snapshot
+## CDP-borrowed Mode: Reconnect Hangs After a Popup That Closes Itself on Load
 
-`get_snapshot()` returns `(empty)` / zero refs on classic `<frameset>`/`<frame>` portal pages, because the main-frame document has no `<body>` for the single `page_snapshot_for_ai()` call to recurse from - unlike modern `<iframe>`-in-`<body>` pages, which are fully supported. Workaround: use raw Playwright (`page.frame(name=...)` + locators) for these pages. See [docs/INTERNALS.md - Nested iframes and frame_path](INTERNALS.md#nested-iframes-and-frame_path).
+### Symptom
 
----
+With `--cdp` / `Browser(cdp=...)` attached to your own running Chrome, a later connect to the same Chrome (the next `bridgic-browser --cdp ...` session, or `Browser(cdp=...)._start()`) hangs until it times out. It follows a page having opened a popup that runs `window.close()` immediately on load.
+
+### Root Cause
+
+An upstream Playwright bug, present in the Playwright versions bridgic 0.1.x uses (1.64.x, also seen on 1.65) and not in 1.61: the instantly self-closing popup is never reported as a `page` and can be left in Chrome as a stuck, blank target that no longer answers CDP. `connect_over_cdp` waits for every existing target to initialise, so one stuck target blocks the whole connect ([microsoft/playwright#42882](https://github.com/microsoft/playwright/issues/42882)). Reproduced with plain Playwright, no bridgic code involved.
+
+Launch modes (bridgic starts its own browser - the default, persistent or ephemeral profile) are not affected beyond the popup not being reported: the browser stays fully usable.
+
+### Workaround
+
+Close the stuck blank tab in that Chrome (it shows no URL), or restart that Chrome, then reconnect. bridgic deliberately does not close tabs it does not own in your Chrome.
+
+### Verification
+
+`tests/integration/test_owned_pages.py::test_self_closing_popup_link_end_to_end` runs this scenario on its own throwaway Chrome (`isolated_chrome` fixture) so the stuck target cannot hang the rest of that module.

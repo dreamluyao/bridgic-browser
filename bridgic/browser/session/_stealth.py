@@ -10,12 +10,15 @@ appear more like regular user browsers, helping bypass bot detection.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import platform as _platform
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 # ========== UA cleanup helpers (R1) ==========
@@ -25,9 +28,9 @@ from typing import Any, Dict, List, Optional
 # UA-CH brand list via CDP `Network.setUserAgentOverride` (see _browser.py).
 
 _FALLBACK_REAL_CHROME_UA: Dict[str, str] = {
-    "darwin": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
-    "linux":  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
-    "win32":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+    "darwin": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+    "linux":  "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
+    "win32":  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36",
 }
 
 
@@ -45,7 +48,8 @@ def build_ua_metadata(chrome_version: str) -> Dict[str, Any]:
     """userAgentMetadata for CDP Network.setUserAgentOverride.
     Keeps Sec-CH-UA brands consistent with our cleaned navigator.userAgent.
     """
-    major = (chrome_version.split(".")[0] if chrome_version else "143")
+    major = (chrome_version.split(".")[0] if chrome_version else "156")
+    full = chrome_version or "156.0.0.0"
     plat_name = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform, "Linux")
     plat_ver = "10.15.7" if sys.platform == "darwin" else ("10.0" if sys.platform == "win32" else "6.0")
     arch = "arm" if "arm" in (_platform.machine() or "").lower() else "x86"
@@ -55,7 +59,16 @@ def build_ua_metadata(chrome_version: str) -> Dict[str, Any]:
             {"brand": "Not_A Brand",   "version": "8"},
             {"brand": "Chromium",      "version": major},
         ],
-        "fullVersion": chrome_version or "143.0.0.0",
+        # Without this, getHighEntropyValues(['fullVersionList']) (and the
+        # Sec-CH-UA-Full-Version-List header) fall back to Chromium's own
+        # default list - "Not:A-Brand"/"Chromium", no "Google Chrome" - which
+        # contradicts `brands` above. Keep the same order and brands.
+        "fullVersionList": [
+            {"brand": "Google Chrome", "version": full},
+            {"brand": "Not_A Brand",   "version": "8.0.0.0"},
+            {"brand": "Chromium",      "version": full},
+        ],
+        "fullVersion": full,
         "platform": plat_name,
         "platformVersion": plat_ver,
         "architecture": arch,
@@ -98,42 +111,37 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   }, 'toString');
 
   // ── navigator.webdriver ────────────────────────────────────────────────────
-  // Goal: match the state real Chrome reaches with --disable-blink-features=
-  // AutomationControlled — the descriptor is absent from Navigator.prototype
-  // entirely, so `'webdriver' in navigator` returns false AND the value is
-  // undefined.
+  // A real user's Chrome reports `navigator.webdriver === false` with the
+  // attribute still on Navigator.prototype (`'webdriver' in navigator` is
+  // true). --disable-blink-features=AutomationControlled, which bridgic always
+  // passes, already produces exactly that, so normally there is nothing to do.
   //
-  // Web IDL §3.7.6 defines interface attributes with `configurable: true`, so
-  // we can just delete the descriptor directly. Re-defining it with an
-  // undefined-getter (an earlier approach) leaves the descriptor in place —
-  // detectors using the `in` operator (fpscanner / incolumitas WEBDRIVER) then
-  // still see it as present, an internally inconsistent fingerprint that no
-  // real Chrome configuration produces.
-  const _wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
-  if (_wdDesc && _wdDesc.configurable) {
-    delete Navigator.prototype.webdriver;
-  } else if (_wdDesc) {
-    // Non-configurable descriptor (very old Chromium quirk): fall back to
-    // an undefined-getter with enumerable:false so at least Object.keys /
-    // for...in / JSON.stringify don't list it.
-    Object.defineProperty(Navigator.prototype, 'webdriver', {
-      get: _mkNative(function () { return undefined; }, ''),
-      configurable: true,
-      enumerable: false,
-    });
-  } else if (navigator.webdriver !== undefined) {
-    // Sub-frame edge case: descriptor not on prototype but value is non-undefined.
-    Object.defineProperty(navigator, 'webdriver', {
-      get: _mkNative(function () { return undefined; }, ''),
-      configurable: true,
-      enumerable: false,
-    });
+  // Never delete the attribute: no real Chrome lacks it, and Fingerprint Pro
+  // classifies the deletion as a `webdriver` bot. Only a `true` value (flag
+  // stripped by a custom launch) is rewritten - on the prototype, as `false`.
+  if (navigator.webdriver === true) {
+    const _wdDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');
+    if (_wdDesc && _wdDesc.configurable) {
+      Object.defineProperty(Navigator.prototype, 'webdriver', {
+        get: _mkNative(function () { return false; }, 'get webdriver'),
+        configurable: true,
+        enumerable: _wdDesc.enumerable,
+      });
+    }
   }
-  // else: property is already absent — safest to leave it alone
 
   // ── navigator.plugins / mimeTypes ─────────────────────────────────────────
-  // Headless Chrome exposes 0 plugins. Real Chrome has PDF Viewer entries.
+  // Real Chrome with its PDF viewer on lists the five PDF Viewer entries.
+  // bridgic turns the viewer off (always_open_pdf_externally, so PDFs
+  // download), which empties the list - a state real users with "Download
+  // PDFs" also have, but one that sannysoft / incolumitas flag. Fill it only
+  // when empty, never replacing a genuine list. Known trade-off: the fake list
+  // coexists with `navigator.pdfViewerEnabled === false`; Fingerprint Pro's
+  // tampering signal does not flag it (verified), whereas the blanket
+  // `window.chrome` / `languages` / `document` overrides this script used to
+  // apply did trip it (as a group; not bisected further).
   // Methods on plugin/mime objects are registered as native so .toString() checks pass.
+  if (navigator.plugins.length === 0) {
   const _makeMime = (type, suffixes, description) =>
     ({ type, suffixes, description, enabledPlugin: null });
 
@@ -200,15 +208,19 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
     get: _mkNative(function () { return _mimeList; }, ''),
     configurable: true,
   });
+  } // end plugins / mimeTypes
 
-  // ── Worker / SharedWorker / ServiceWorker wrappers (R3) ──────────────────
+  // ── Worker / SharedWorker wrappers (R3) ─────────────────────────────────
   // page.on('worker') / page.on('serviceworker') are too late: detection libs
   // spawn workers and synchronously postMessage navigator props back. CDP
-  // `worker.evaluate` is async — it always loses this race.
+  // `worker.evaluate` is async — it always loses this race (pausing workers
+  // via Target.setAutoAttach was measured at ~93% first-line coverage, since
+  // Playwright resumes them itself).
   //
-  // Hook the worker spawn APIs at construct/register time and prepend our
-  // stealth code via importScripts so it runs FIRST inside the new worker,
-  // before any line of detector code touches navigator.
+  // Hook the worker constructors and swap in a blob: wrapper that runs our
+  // stealth code FIRST, then the real script - via importScripts for classic
+  // workers, via ordered static imports for module workers - before any line
+  // of detector code touches navigator.
   //
   // __BRIDGIC_WORKER_STEALTH__ is a JS-string-literal placeholder substituted
   // by get_init_script() with the full worker stealth body.
@@ -219,127 +231,158 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   // worker. We never touch iframe Workers.
   if ((function () { try { return window === window.top; } catch (_) { return false; } })()) {
   const _BRIDGIC_STEALTH = "__BRIDGIC_WORKER_STEALTH__";
-  const _bridgicWrapWorkerURL = (scriptURL) => {
+  const _origCreateObjectURL = URL.createObjectURL;
+  const _origRevokeObjectURL = URL.revokeObjectURL;
+  const _bridgicMakeURL = (parts) =>
+    _origCreateObjectURL.call(URL, new Blob(parts, { type: 'text/javascript' }));
+
+  // Page blob: URL -> Blob, held only until the page revokes the URL (the
+  // browser keeps the Blob alive exactly that long anyway). Lets the wrapper
+  // copy a blob worker's source at construct time: libraries (Vite inline
+  // workers, many detectors) revoke the URL right after `new Worker(url)`,
+  // while the wrapped worker only fetches it later, from inside the worker.
+  const _bridgicPageBlobs = new Map();
+  try {
+    URL.createObjectURL = _mkNative(function createObjectURL(obj) {
+      const url = _origCreateObjectURL.call(URL, obj);
+      try { if (obj instanceof Blob) _bridgicPageBlobs.set(url, obj); } catch (_) {}
+      return url;
+    }, 'createObjectURL');
+    URL.revokeObjectURL = _mkNative(function revokeObjectURL(url) {
+      try { _bridgicPageBlobs.delete(String(url)); } catch (_) {}
+      return _origRevokeObjectURL.call(URL, url);
+    }, 'revokeObjectURL');
+  } catch (_) {}
+
+  // One wrapper per (script, type): reusing the URL keeps SharedWorker
+  // instances shared (identity is keyed by script URL) and avoids leaking a
+  // blob per construct.
+  const _bridgicWrapCache = new Map();
+  let _bridgicStealthModuleURL = null;
+  const _bridgicWrapWorkerURL = (scriptURL, options) => {
     try {
-      const u = String(scriptURL);
-      const wrapper = _BRIDGIC_STEALTH + ";importScripts(" + JSON.stringify(u) + ");";
-      const blob = new Blob([wrapper], { type: 'application/javascript' });
-      return URL.createObjectURL(blob);
+      // Absolute first: inside the wrapper the base URL is our blob:, against
+      // which a relative URL like 'pdf.worker.mjs' cannot resolve.
+      let target = new URL(String(scriptURL), location.href).href;
+      const isModule = !!(options && typeof options === 'object' && options.type === 'module');
+      const key = (isModule ? 'module ' : 'classic ') + target;
+      const cached = _bridgicWrapCache.get(key);
+      if (cached) return cached;
+      if (target.startsWith('blob:')) {
+        const blob = _bridgicPageBlobs.get(target);
+        if (!blob) return scriptURL;  // unknown origin of the blob: leave untouched
+        target = _origCreateObjectURL.call(URL, blob);
+      }
+      let wrapped;
+      if (isModule) {
+        // Module workers cannot call importScripts. Static imports evaluate in
+        // order, so the stealth module still runs before any line of the
+        // target, and the target's own relative imports resolve against its
+        // real URL.
+        if (!_bridgicStealthModuleURL) _bridgicStealthModuleURL = _bridgicMakeURL([_BRIDGIC_STEALTH]);
+        wrapped = _bridgicMakeURL([
+          'import ' + JSON.stringify(_bridgicStealthModuleURL) + ';import ' + JSON.stringify(target) + ';',
+        ]);
+      } else {
+        wrapped = _bridgicMakeURL([_BRIDGIC_STEALTH + ';importScripts(' + JSON.stringify(target) + ');']);
+      }
+      _bridgicWrapCache.set(key, wrapped);
+      return wrapped;
     } catch (_) {
       return scriptURL;
     }
   };
-  // Only wrap blob: URLs (always same-origin to creator) and same-origin URLs.
-  // Cross-origin worker scripts (e.g. https://www.gstatic.com/recaptcha/...)
-  // would have our blob worker do `importScripts(crossOriginURL)`, which fails
-  // CORS unless the cross-origin host serves Access-Control-Allow-Origin — and
-  // most don't. Result: worker silently dies, library hangs forever
-  // (reCAPTCHA v3 was the regression that surfaced this).
-  // Detector libraries (incolumitas, fpscanner, etc.) build workers from
-  // inline `URL.createObjectURL(new Blob([code]))` — i.e. blob: URLs — so
-  // they're still wrapped and patched.
+  // Only wrap blob: / data: workers - the pattern detector libraries use
+  // (incolumitas, fpscanner, ...: `new Worker(URL.createObjectURL(new
+  // Blob([code])))`). Their base URL is already opaque, so the wrapper is
+  // transparent to them apart from stealth running first.
+  //
+  // Workers loaded from a real URL are NOT wrapped: inside a wrapper the base
+  // URL and `self.location` become our blob:, which breaks every relative path
+  // the worker resolves (fetch('/api'), XHR, importScripts('x.js')) and exposes
+  // a blob: location. They run untouched and get the worker stealth body via
+  // the post-start CDP injection (`Browser._arm_worker_stealth`), which is not
+  // guaranteed to beat the worker's first line. Cross-origin URL workers were
+  // never wrapped (importScripts across origins fails CORS - reCAPTCHA v3).
   const _bridgicWorkerWrapSafe = (scriptURL) => {
     try {
       const u = String(scriptURL);
-      if (u.startsWith('blob:') || u.startsWith('data:')) return true;
-      const parsed = new URL(u, location.href);
-      return parsed.origin === location.origin;
+      return u.startsWith('blob:') || u.startsWith('data:');
     } catch (_) {
       return false;
     }
   };
 
-  try {
-    const _OrigWorker = window.Worker;
-    if (_OrigWorker) {
-      const _W = new Proxy(_OrigWorker, {
-        construct(target, args) {
+  // Wrapped (blob:/data:) workers see the wrapper's blob: URL as
+  // `self.location` instead of the page-created one.
+  for (const _name of ['Worker', 'SharedWorker']) {
+    try {
+      const _Orig = window[_name];
+      if (!_Orig) continue;
+      const _P = new Proxy(_Orig, {
+        construct(target, args, newTarget) {
           try {
-            let [scriptURL, options] = args;
+            const [scriptURL, options] = args;
             if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-              return new target(_bridgicWrapWorkerURL(scriptURL), options);
+              const rest = args.slice(1);
+              return Reflect.construct(target, [_bridgicWrapWorkerURL(scriptURL, options), ...rest], newTarget);
             }
           } catch (_) {}
-          return new target(...args);
+          return Reflect.construct(target, args, newTarget);
         }
       });
-      _mkNative(_W, 'Worker');
-      Object.defineProperty(window, 'Worker', { value: _W, writable: true, configurable: true });
-    }
-  } catch (_) {}
+      _mkNative(_P, _name);
+      Object.defineProperty(window, _name, { value: _P, writable: true, configurable: true });
+    } catch (_) {}
+  }
 
-  try {
-    const _OrigSharedWorker = window.SharedWorker;
-    if (_OrigSharedWorker) {
-      const _SW = new Proxy(_OrigSharedWorker, {
-        construct(target, args) {
-          try {
-            let [scriptURL, options] = args;
-            if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-              return new target(_bridgicWrapWorkerURL(scriptURL), options);
-            }
-          } catch (_) {}
-          return new target(...args);
-        }
-      });
-      _mkNative(_SW, 'SharedWorker');
-      Object.defineProperty(window, 'SharedWorker', { value: _SW, writable: true, configurable: true });
-    }
-  } catch (_) {}
-
-  // ServiceWorker uses navigator.serviceWorker.register(url, options) — a
-  // method, not a constructor. importScripts works inside SWs the same way.
-  try {
-    if (navigator.serviceWorker && navigator.serviceWorker.register) {
-      const _origReg = navigator.serviceWorker.register.bind(navigator.serviceWorker);
-      navigator.serviceWorker.register = _mkNative(function register(scriptURL, options) {
-        try {
-          if (scriptURL && (typeof scriptURL === 'string' || scriptURL instanceof URL) && _bridgicWorkerWrapSafe(scriptURL)) {
-            return _origReg(_bridgicWrapWorkerURL(scriptURL), options);
-          }
-        } catch (_) {}
-        return _origReg(scriptURL, options);
-      }, 'register');
-    }
-  } catch (_) {}
+  // navigator.serviceWorker.register is deliberately NOT wrapped: browsers
+  // reject blob: service worker scripts outright ("URL protocol ... is not
+  // supported"), so a wrapper can only break registration. Service workers
+  // get the late (CDP) worker patch instead.
   } // end top-frame-only Worker wrappers
 
   // ── navigator.languages ───────────────────────────────────────────────────
   // __BRIDGIC_LANGS__ is replaced by get_init_script() based on the Browser locale setting.
   // Keeping navigator.languages[0] consistent with navigator.language avoids a detectable mismatch.
+  // --lang normally gets this right already; override only on a mismatch.
   try {
-    Object.defineProperty(navigator, 'languages', {
-      get: _mkNative(function () { return __BRIDGIC_LANGS__; }, ''),
-      configurable: true,
-    });
+    const _langs = __BRIDGIC_LANGS__;
+    if (JSON.stringify(Array.from(navigator.languages || [])) !== JSON.stringify(_langs)) {
+      Object.defineProperty(navigator, 'languages', {
+        get: _mkNative(function () { return _langs; }, ''),
+        configurable: true,
+      });
+    }
   } catch (_) {}
 
   // ── window.chrome ─────────────────────────────────────────────────────────
-  // Headless Chrome may have a missing or incomplete chrome object.
-  // Check all expected fields: a partial chrome (e.g. runtime present but csi/loadTimes absent)
-  // is equally detectable and must also be patched.
+  // Old headless Chrome may have a missing or incomplete chrome object.
+  // A real Chrome page has exactly `loadTimes`, `csi`, `app` (in that order);
+  // `chrome.runtime` only appears when an installed extension exposes itself
+  // to the page, so its absence is normal and must NOT trigger the patch -
+  // replacing a genuine chrome object with fakes is a tampering signal.
   // All methods are wrapped with _mkNative so .toString() checks see native code.
-  if (!window.chrome || !window.chrome.runtime || !window.chrome.csi || !window.chrome.loadTimes) {
+  if (!window.chrome || !window.chrome.csi || !window.chrome.loadTimes) {
     const _chrome = {
+      loadTimes: null,  // filled below; keeps real Chrome's key order
+      csi: null,
       app: {
         isInstalled:    false,
         getDetails:     _mkNative(function getDetails()     { return null; },            'getDetails'),
         getIsInstalled: _mkNative(function getIsInstalled() { return false; },           'getIsInstalled'),
         installState:   _mkNative(function installState()   { return 'not_installed'; }, 'installState'),
       },
-      runtime: {
-        connect:     _mkNative(function connect()     {}, 'connect'),
-        sendMessage: _mkNative(function sendMessage() {}, 'sendMessage'),
-      },
-      csi: _mkNative(function csi() {
+    };
+    _chrome.csi = _mkNative(function csi() {
         return {
           onloadT: Date.now(),
           pageT:   Date.now() - (performance.timeOrigin ?? performance.timing?.navigationStart ?? 0),
           startE:  Date.now() - 1000,
           tran:    15,
         };
-      }, 'csi'),
-      loadTimes: _mkNative(function loadTimes() {
+      }, 'csi');
+    _chrome.loadTimes = _mkNative(function loadTimes() {
         return {
           commitLoadTime:               Date.now() / 1000 - 1,
           connectionInfo:               'h2',
@@ -355,8 +398,7 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
           wasFetchedViaSpdy:            true,
           wasNpnNegotiated:             true,
         };
-      }, 'loadTimes'),
-    };
+      }, 'loadTimes');
     try {
       Object.defineProperty(window, 'chrome', {
         value: _chrome, writable: false, enumerable: true, configurable: false,
@@ -365,14 +407,20 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   }
 
   // ── navigator.permissions ─────────────────────────────────────────────────
-  // Headless returns 'denied' for notification queries without ever prompting;
-  // real Chrome returns 'default' (not yet asked).
+  // Some headless builds report Notification.permission 'denied' without ever
+  // prompting, while real Chrome has never been asked ('default', which the
+  // Permissions API spells 'prompt'). Only that state is patched (together
+  // with Notification.permission below); otherwise query() stays native.
   // Wrapped with _mkNative so permissions.query.toString() returns native code.
-  if (navigator.permissions && navigator.permissions.query) {
+  if (navigator.permissions && navigator.permissions.query
+      && window.Notification && Notification.permission === 'denied') {
     const _origQuery = navigator.permissions.query.bind(navigator.permissions);
     navigator.permissions.query = _mkNative(function query(params) {
       if (params && params.name === 'notifications') {
-        return Promise.resolve({ state: Notification.permission === 'denied' ? 'default' : Notification.permission, onchange: null });
+        return _origQuery(params).then((status) => {
+          try { Object.defineProperty(status, 'state', { get: _mkNative(function () { return 'prompt'; }, 'get state'), configurable: true }); } catch (_) {}
+          return status;
+        });
       }
       return _origQuery(params);
     }, 'query');
@@ -394,9 +442,16 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
   // Headless: the tab is never the OS focus target → hasFocus() returns false,
   // visibilityState = 'hidden'. Cloudflare, DataDome and PerimeterX all probe
   // these to identify headless environments. Real tabs are visible and focused.
-  try { document.hasFocus = _mkNative(function hasFocus() { return true; }, 'hasFocus'); } catch (_) {}
-  try { Object.defineProperty(document, 'hidden',          { get: _mkNative(function () { return false;     }, ''), configurable: true }); } catch (_) {}
-  try { Object.defineProperty(document, 'visibilityState', { get: _mkNative(function () { return 'visible'; }, ''), configurable: true }); } catch (_) {}
+  // Playwright's focus emulation usually makes all three genuine already, and
+  // an override on `document` itself is visible as an own property, so patch
+  // only what is actually wrong when the page starts.
+  if (!document.hasFocus()) {
+    try { document.hasFocus = _mkNative(function hasFocus() { return true; }, 'hasFocus'); } catch (_) {}
+  }
+  if (document.visibilityState !== 'visible') {
+    try { Object.defineProperty(document, 'hidden',          { get: _mkNative(function () { return false;     }, ''), configurable: true }); } catch (_) {}
+    try { Object.defineProperty(document, 'visibilityState', { get: _mkNative(function () { return 'visible'; }, ''), configurable: true }); } catch (_) {}
+  }
 
   // ── window.outerWidth / outerHeight ───────────────────────────────────────
   // Headless may set these to 0. With --headless=new the screen context option
@@ -446,17 +501,17 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
     const _patchWebGL = (Ctx) => {
       if (!Ctx) return;
       const _orig = Ctx.prototype.getParameter;
+      // Decide on the RENDERER only, and swap vendor + renderer as a pair. The
+      // vendor alone says nothing: real Chrome reports "Google Inc. (<GPU
+      // vendor>)" for every ANGLE GPU (e.g. "Google Inc. (Intel)" on Windows),
+      // and rewriting that while the genuine ANGLE renderer stays is exactly
+      // the mismatched pair anti-detect browsers get caught on.
       Ctx.prototype.getParameter = _mkNative(function getParameter(parameter) {
         const _val = _orig.call(this, parameter);
-        if (parameter === 37445) {                                    // UNMASKED_VENDOR_WEBGL
-          if (_val && (_val.includes('Google') || _val === '')) return 'Intel Inc.';
-          return _val;
-        }
-        if (parameter === 37446) {                                    // UNMASKED_RENDERER_WEBGL
-          if (_val && (_val.includes('SwiftShader') || _val === '')) return 'Intel Iris OpenGL Engine';
-          return _val;
-        }
-        return _val;
+        if (parameter !== 37445 && parameter !== 37446) return _val;  // UNMASKED_VENDOR/RENDERER_WEBGL
+        const _renderer = parameter === 37446 ? _val : _orig.call(this, 37446);
+        if (typeof _renderer !== 'string' || !_renderer.includes('SwiftShader')) return _val;
+        return parameter === 37445 ? 'Intel Inc.' : 'Intel Iris OpenGL Engine';
       }, 'getParameter');
     };
     _patchWebGL(window.WebGLRenderingContext);
@@ -483,8 +538,10 @@ _STEALTH_INIT_SCRIPT_TEMPLATE: str = """
 #     spec, but Playwright Chromium leaves them undefined in worker scope,
 #     producing a main↔worker diff that incolumitas explicitly probes
 #
-# UA in workers is automatically inherited from Network/Emulation
-# setUserAgentOverride applied on the parent page, so no UA patch needed here.
+#   - userAgent / appVersion / userAgentData brands: only when the worker
+#     still reports HeadlessChrome. Dedicated workers inherit the page's
+#     Emulation.setUserAgentOverride (R1); shared and service workers are
+#     separate targets and do not.
 _STEALTH_WORKER_SCRIPT: str = """
 (function () {
   try {
@@ -559,23 +616,73 @@ _STEALTH_WORKER_SCRIPT: str = """
       });
     }
   } catch (_) {}
+  // UA: dedicated workers inherit R1's CDP override, but shared and service
+  // workers are separate targets it never reaches, so they report
+  // `HeadlessChrome/<ver>` and Chromium's default UA-CH brands. Rewrite only
+  // when the marker is present (no-op where the override already applied).
+  // Brands mirror build_ua_metadata(); versions come from this UA string,
+  // which carries the same Chrome version the page-side override uses.
+  // Limit: the HTTP User-Agent header of a shared worker's own requests is
+  // not reachable from JS and still says HeadlessChrome.
+  try {
+    const _rawUA = navigator.userAgent;
+    if (_rawUA && _rawUA.indexOf('HeadlessChrome') !== -1) {
+      const _cleanUA = _rawUA.replace(/HeadlessChrome/g, 'Chrome');
+      const _cleanAV = String(navigator.appVersion || '').replace(/HeadlessChrome/g, 'Chrome');
+      Object.defineProperty(navigator, 'userAgent', { get: function () { return _cleanUA; }, configurable: true });
+      Object.defineProperty(navigator, 'appVersion', { get: function () { return _cleanAV; }, configurable: true });
+      const _m = /Chrome\\/(\\d+)((?:\\.\\d+)*)/.exec(_cleanUA);
+      const _uad = navigator.userAgentData;
+      if (_m && _uad) {
+        const _major = _m[1], _full = _m[1] + _m[2];
+        const _mk = function (v, nab) {
+          return [
+            { brand: 'Google Chrome', version: v },
+            { brand: 'Not_A Brand', version: nab },
+            { brand: 'Chromium', version: v },
+          ];
+        };
+        const _brands = _mk(_major, '8');
+        Object.defineProperty(_uad, 'brands', { get: function () { return _brands.map(function (b) { return Object.assign({}, b); }); }, configurable: true });
+        const _origHEV = _uad.getHighEntropyValues;
+        if (typeof _origHEV === 'function') {
+          _uad.getHighEntropyValues = function getHighEntropyValues(hints) {
+            return _origHEV.call(this, hints).then(function (r) {
+              const out = Object.assign({}, r);
+              out.brands = _mk(_major, '8');
+              if ('fullVersionList' in out) out.fullVersionList = _mk(_full, '8.0.0.0');
+              if ('uaFullVersion' in out) out.uaFullVersion = _full;
+              return out;
+            });
+          };
+        }
+        const _origToJSON = _uad.toJSON;
+        if (typeof _origToJSON === 'function') {
+          _uad.toJSON = function toJSON() {
+            const j = _origToJSON.call(this);
+            j.brands = _mk(_major, '8');
+            return j;
+          };
+        }
+        // In worker scope the getter returns a NEW object on every access, so
+        // the patched instance must be pinned or the patches are thrown away.
+        Object.defineProperty(navigator, 'userAgentData', { get: function () { return _uad; }, configurable: true });
+      }
+    }
+  } catch (_) {}
   // WebGL vendor/renderer in worker (OffscreenCanvas) — must match main-thread
   // patch (Intel Inc. / Intel Iris OpenGL Engine) or `hasInconsistentWorkerValues` flips.
   try {
     const _patchWG = (Ctx) => {
       if (!Ctx) return;
       const _orig = Ctx.prototype.getParameter;
+      // Same rule as the main thread: decide on the renderer, swap as a pair.
       Ctx.prototype.getParameter = function getParameter(parameter) {
         const _val = _orig.call(this, parameter);
-        if (parameter === 37445) {
-          if (_val && (String(_val).indexOf('Google') !== -1 || _val === '')) return 'Intel Inc.';
-          return _val;
-        }
-        if (parameter === 37446) {
-          if (_val && (String(_val).indexOf('SwiftShader') !== -1 || _val === '')) return 'Intel Iris OpenGL Engine';
-          return _val;
-        }
-        return _val;
+        if (parameter !== 37445 && parameter !== 37446) return _val;
+        const _renderer = parameter === 37446 ? _val : _orig.call(this, 37446);
+        if (typeof _renderer !== 'string' || _renderer.indexOf('SwiftShader') === -1) return _val;
+        return parameter === 37445 ? 'Intel Inc.' : 'Intel Iris OpenGL Engine';
       };
     };
     if (typeof WebGLRenderingContext  !== 'undefined') _patchWG(WebGLRenderingContext);
@@ -723,7 +830,7 @@ CHROME_DISABLED_COMPONENTS: List[str] = [
     "ImprovedCookieControls",
     "LazyFrameLoading",
     "LensOverlay",
-    "MediaRouter",
+    # "MediaRouter" deliberately absent - see FINGERPRINT_VISIBLE_FEATURES.
     "PaintHolding",
     "ThirdPartyStoragePartitioning",
     "Translate",
@@ -745,6 +852,30 @@ CHROME_DISABLED_COMPONENTS: List[str] = [
     # of opening an in-browser viewer that the agent cannot interact with.
     "ChromePDF",
 ]
+
+# ========== Features that must stay enabled under stealth ==========
+# Disabling these changes behaviour a page can observe, and the change is itself
+# the signature of an automation launcher (Playwright disables all of them by
+# default), so they are stripped from the merged --disable-features flag in
+# every mode, whichever list they came from.
+#
+# - MediaRouter: without it the Presentation API answers differently -
+#   `new PresentationRequest(url).start()` rejects at once with
+#   "NotFoundError: No screens found." (real Chrome leaves it pending) and
+#   `.reconnect(id)` rejects with "Error joining route: No matching route"
+#   (real Chrome: "Route not found"). Fingerprint Pro's bot detection keys on
+#   it: with nothing but `--disable-features=MediaRouter` added, an otherwise
+#   untouched system Chrome is classified as `bad` bot
+#   (`chromium_automation`) and demo.fingerprint.com/web-scraping blocks it.
+FINGERPRINT_VISIBLE_FEATURES: frozenset = frozenset({"MediaRouter"})
+
+
+def _merge_disabled_features(*feature_lists: List[str]) -> List[str]:
+    """Merge --disable-features lists in order, dropping duplicates and
+    anything in FINGERPRINT_VISIBLE_FEATURES."""
+    merged = dict.fromkeys(f for features in feature_lists for f in features)
+    return [f for f in merged if f not in FINGERPRINT_VISIBLE_FEATURES]
+
 
 # ========== Chrome Default Args (browser-use/profile.py:118-186) ==========
 CHROME_STEALTH_ARGS: List[str] = [
@@ -894,6 +1025,16 @@ class StealthConfig:
         Whether running in Docker environment. Auto-detected by default.
     permissions : list[str]
         Browser permissions to grant.
+    apply_to_custom_binary : bool
+        Launch a user-selected browser (``channel`` / ``executable_path``)
+        exactly the way bridgic launches its bundled Chromium: the full
+        stealth Chrome flag set, and in headless mode the full binary with
+        ``--headless=new``. Default False, which keeps the long-standing
+        behaviour of skipping stealth Chrome flags for a user-selected binary.
+        Use it to run a patched full Chrome (system Chrome stable, or Chrome
+        for Testing's ``chrome`` build) with the same launch fingerprint as the
+        bundled Chromium. Not meant for ``chrome-headless-shell``, which is
+        always headless and does not take ``--headless=new``.
 
     Examples
     --------
@@ -914,6 +1055,10 @@ class StealthConfig:
     permissions: List[str] = field(
         default_factory=lambda: ["clipboard-read", "clipboard-write", "notifications"]
     )
+    # Added last so positional StealthConfig(...) calls keep their meaning.
+    apply_to_custom_binary: bool = False
+    """Launch a user-selected channel/executable_path with the same stealth flags
+    and headless handling as the bundled Chromium. For full Chrome binaries only."""
 
 
 def _get_playwright_disabled_features() -> List[str]:
@@ -924,20 +1069,48 @@ def _get_playwright_disabled_features() -> List[str]:
     stale on every Playwright upgrade), we parse it at runtime so our combined flag
     always stays in sync.
 
-    Returns an empty list if the file cannot be read (e.g. non-standard install).
+    The list's location depends on the Playwright version:
+
+    - <= 1.57: its own module, ``lib/server/chromium/chromiumSwitches.js``
+      (``const disabledFeatures = [...].filter(...)``).
+    - >= 1.61 (bundled driver): inlined into ``lib/coreBundle.js``
+      (``disabledFeatures = [...].filter(Boolean)``).
+
+    Getting this wrong is not cosmetic: bridgic appends its own
+    ``--disable-features`` flag, and Chrome honours only the last one, so an
+    empty list here silently re-enables every feature Playwright disables
+    (e.g. ``ThirdPartyStoragePartitioning``, and redirect fixes that request
+    interception depends on). A warning is logged when nothing is found.
     """
     import re as _re
+    lib = None
     try:
         import playwright as _pw
-        switches_js = Path(_pw.__file__).parent / "driver/package/lib/server/chromium/chromiumSwitches.js"
-        text = switches_js.read_text(encoding="utf-8")
-        # Locate the disabledFeatures array body: everything between the outer [ and ].filter
-        m = _re.search(r'const disabledFeatures\s*=.*?\[(.+?)\]\.filter', text, _re.DOTALL)
-        if not m:
-            return []
-        return [f for f in _re.findall(r'"([^"]+)"', m.group(1)) if f]
+        lib = Path(_pw.__file__).parent / "driver" / "package" / "lib"
+        for candidate in (lib / "server" / "chromium" / "chromiumSwitches.js", lib / "coreBundle.js"):
+            if not candidate.is_file():
+                continue
+            text = candidate.read_text(encoding="utf-8")
+            # The array body: everything between `disabledFeatures = [` (or, on
+            # <= 1.57, `disabledFeatures = (assistantMode) => [`) and `].filter`.
+            m = _re.search(r'\bdisabledFeatures\s*=[^\[]*\[(.*?)\]\.filter', text, _re.DOTALL)
+            if not m:
+                continue
+            # Drop `// ...` comments first - they sit between entries and can
+            # contain quoted words of their own.
+            body = _re.sub(r"//[^\n]*", "", m.group(1))
+            features = [f for f in _re.findall(r'"([^"]+)"', body) if f]
+            if features:
+                return features
     except Exception:
-        return []
+        logger.debug("Reading Playwright's disabled-features list failed", exc_info=True)
+    logger.warning(
+        "Could not read Playwright's default --disable-features list from %s; "
+        "bridgic's stealth --disable-features flag will override Playwright's "
+        "defaults. Check the Playwright version is supported.",
+        lib,
+    )
+    return []
 
 
 class StealthArgsBuilder:
@@ -1006,7 +1179,7 @@ class StealthArgsBuilder:
             # accidentally re-enable features that Playwright disables for stability
             # (e.g. AutoDeElevate, RenderDocument added in newer Playwright versions).
             pw_features = _get_playwright_disabled_features()
-            combined = list(dict.fromkeys(pw_features + list(CHROME_DISABLED_COMPONENTS)))
+            combined = _merge_disabled_features(pw_features, CHROME_DISABLED_COMPONENTS)
             args.append(f"--disable-features={','.join(combined)}")
         else:
             # Minimal stealth args for headed mode.
@@ -1024,7 +1197,7 @@ class StealthArgsBuilder:
             # stay disabled — without it, cross-origin OAuth iframes (Google login)
             # cannot access cookies, causing bot-detection failures.
             pw_features = _get_playwright_disabled_features()
-            combined = list(dict.fromkeys(pw_features + list(CHROME_DISABLED_COMPONENTS_HEADED)))
+            combined = _merge_disabled_features(pw_features, CHROME_DISABLED_COMPONENTS_HEADED)
             args.append(f"--disable-features={','.join(combined)}")
             # Set --lang from actual locale so it's consistent with navigator.language
             lang = locale.replace("_", "-") if locale else "en-US"

@@ -232,7 +232,7 @@ Phase 1: aria-ref fast path (O(1))
   Implementation:
     scope = page
     for nth in ref_data.frame_path:          # build scope chain following frame_path
-        scope = scope.frame_locator("iframe").nth(nth)
+        scope = scope.frame_locator(FRAME_ELEMENT_SELECTOR).nth(nth)
     locator = scope.locator(f"aria-ref={ref_data.playwright_ref}")
     count = await locator.count()
     count == 1 → return directly (Playwright's _jumpToAriaRefFrameIfNeeded guarantees routing)
@@ -248,7 +248,7 @@ Phase 2: CSS rebuild path (get_locator_from_ref_async)
     4) STRUCTURAL_NOISE_ROLES with match_text            ← CSS-scoped + filter(has_text) + nth
     5) STRUCTURAL_NOISE_ROLES child-anchor path          ← unnamed noise with no text
     6) get_by_role(role)                                 ← bare role fallback when no name
-  scope: chain frame_locator("iframe").nth(n) per frame_path level first
+  scope: chain frame_locator(FRAME_ELEMENT_SELECTOR).nth(n) per frame_path level first
   nth: applied only when locator key space matches role:name key space (excluding STRUCTURAL_NOISE/TEXT_LEAF)
 
 STRUCTURAL_NOISE child-anchor path (strategy 5) detail:
@@ -319,12 +319,12 @@ All three locator-building code paths (aria-ref fast path, `get_locator_from_ref
 ```python
 scope = page
 for local_nth in frame_path:
-    scope = scope.frame_locator("iframe").nth(local_nth)
+    scope = scope.frame_locator(FRAME_ELEMENT_SELECTOR).nth(local_nth)
 ```
 
 `_iframe_local_counters: Dict[tuple, int]` (`_snapshot.py:1229`) tracks the iframe count under each parent path, ensuring per-level nth values are independent across multiple nesting levels.
 
-**Caveat — legacy `<frameset>`/`<frame>` pages are not covered**: `get_snapshot()` returns empty for a classic frameset document (a document with `<frameset>`/`<frame>` instead of `<body>`) because the single `page_snapshot_for_ai(page)` call on the main frame has no accessibility node to recurse from; each `<frame>`'s own content is fully readable via raw Playwright (`page.frame(name=...)`), just not through bridgic's snapshot/ref system. See [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md#legacy-frameset-pages-return-an-empty-snapshot).
+**Legacy `<frameset>`/`<frame>` pages**: since Playwright 1.62 the AI snapshot inlines `<frame>` content exactly like `<iframe>` content, in DOM order, so `frame_path` indexes over both. Every frame scoping step therefore uses `FRAME_ELEMENT_SELECTOR` (`"iframe, frame"`, in `_snapshot.py`) - with `"iframe"` alone, refs inside a frameset page appear in the snapshot but never resolve. Covered by `tests/integration/test_frameset.py`.
 
 ---
 
@@ -361,23 +361,21 @@ Function.prototype.toString = _mkNative(function toString() {
 
 ### Patched properties
 
-- `navigator.webdriver` → **conditionally** `undefined`; checks `Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver')` first and patches the prototype descriptor. Falls back to instance property only if the prototype has no descriptor but the value is non-undefined. Avoids creating an own-property (which makes `'webdriver' in navigator` = true — detectable in real Chrome where the property is absent).
-- `navigator.plugins` / `navigator.mimeTypes` → realistic PDF Viewer entries (5 plugins, 2 MIME types); each plugin holds its own per-plugin mime copies so `enabledPlugin` refs are correct. The `item(i)` accessor truncates `i` to uint32 via `i >>> 0` to match Web IDL §3.2.4 indexed-property semantics — without this `plugins.item(4294967296)` returns `null` instead of `plugins[0]`, which `incolumitas` `overflowTest` flags.
-- `navigator.languages` → derived from `Browser(locale=...)` to keep `navigator.language === navigator.languages[0]` (e.g. `["zh-CN", "zh", "en"]` for `locale="zh-CN"`); defaults to `["en-US", "en"]`
-- `window.chrome` → complete object with `runtime`, `csi()`, `loadTimes()` (all wrapped with `_mkNative`)
-- `navigator.permissions.query` → returns `"default"` for notifications (not `"denied"`); wrapped with `_mkNative`
+- `navigator.webdriver` → left as real Chrome has it (`false`, attribute present on `Navigator.prototype`; `--disable-blink-features=AutomationControlled` produces that already). Only a `true` value is rewritten to `false` on the prototype. It is **never deleted**: a genuine Chrome always has the attribute, and Fingerprint Pro classifies the deletion as a `webdriver` bot. Consequence: `bot.incolumitas.com` reports `WEBDRIVER: FAIL`, exactly as it does for a genuine Chrome (see `KNOWN_LIMITATIONS.md`)
+- `navigator.plugins` / `navigator.mimeTypes` → realistic PDF Viewer entries (5 plugins, 2 MIME types); each plugin holds its own per-plugin mime copies so `enabledPlugin` refs are correct. The `item(i)` accessor truncates `i` to uint32 via `i >>> 0` to match Web IDL §3.2.4 indexed-property semantics — without this `plugins.item(4294967296)` returns `null` instead of `plugins[0]`, which `incolumitas` `overflowTest` flags. Filled only when the list is empty; bridgic's own `always_open_pdf_externally` preference empties it (and sets `pdfViewerEnabled` to `false`, which the fake list then contradicts; Fingerprint Pro does not flag it).
+- `navigator.languages` → derived from `Browser(locale=...)` to keep `navigator.language === navigator.languages[0]` (e.g. `["zh-CN", "zh", "en"]` for `locale="zh-CN"`); defaults to `["en-US", "en"]` Overridden only when the live value differs.
+- `window.chrome` → patched only when `chrome`, `chrome.csi` or `chrome.loadTimes` is missing; then built as `loadTimes`, `csi`, `app` (real Chrome's keys and order; all wrapped with `_mkNative`). `chrome.runtime` is absent on real pages unless an extension exposes itself, so it neither triggers the patch nor gets faked
+- `navigator.permissions.query` → wrapped only when `Notification.permission === 'denied'` (the headless quirk); the notifications query then reports state `'prompt'` on the genuine `PermissionStatus` (the Permissions API never says `'default'`). Otherwise left native
 - `window.outerWidth/Height` → matches `innerWidth/Height` when zero (guard for edge cases; with `--headless=new` + `screen` context option these are already correctly set by Chrome)
 - `navigator.deviceMemory` → `8` (headless environments may return `undefined`)
 - `navigator.hardwareConcurrency` → `8` when value is 0 or 1 (headless may report fewer cores)
 - `navigator.connection` → `{ effectiveType: '4g', downlink: 10, rtt: 100, saveData: false }` when absent
-- `WebGLRenderingContext` / `WebGL2RenderingContext` → `getParameter(37445/37446)` **conditionally** returns `'Intel Inc.'` / `'Intel Iris OpenGL Engine'` only when the real vendor contains `'Google'` or `'SwiftShader'` (masks SwiftShader which is a well-known bot signal). On headed Apple Silicon Mac the real `'Apple Inc.'` value is preserved so the WebGL fingerprint stays consistent with DPI, Canvas, and font rendering signals. `getParameter` is wrapped with `_mkNative`.
-- `document.hasFocus()` → always returns `true` (headless tabs return `false` by default; Cloudflare and DataDome probe this); wrapped with `_mkNative`
-- `document.hidden` → always `false` (via `Object.defineProperty`)
-- `document.visibilityState` → always `'visible'` (via `Object.defineProperty`); headless tabs default to `'hidden'` which is a strong bot signal
+- `WebGLRenderingContext` / `WebGL2RenderingContext` → `getParameter(37445/37446)` returns `'Intel Inc.'` / `'Intel Iris OpenGL Engine'` **only when the renderer contains `SwiftShader`**, swapping vendor and renderer as a pair (same rule in the worker body). The vendor is never used to decide: real Chrome reports `"Google Inc. (<GPU vendor>)"` for every ANGLE GPU, and rewriting that while keeping the genuine ANGLE renderer was a mismatched pair Fingerprint Pro flagged
+- `document.hasFocus()` → returns `true`, patched only if it is `false` when the document starts (Playwright's focus emulation normally makes it genuine already, and an override shows up as an own property of `document`); wrapped with `_mkNative`
+- `document.hidden` / `document.visibilityState` → `false` / `'visible'`, patched only if the document starts hidden
 - `Notification.permission` → guarded: only patched if `Notification` exists and its permission is `'denied'`; returns `'default'`
 - `navigator.plugins` / `navigator.mimeTypes` **prototype identity** (R2): after the array is built, `Object.setPrototypeOf(_pluginList, PluginArray.prototype)` and `_plugins.forEach(p => Object.setPrototypeOf(p, Plugin.prototype))` (same for `MimeTypeArray` / `MimeType`). Without this, `Object.getPrototypeOf(navigator.plugins).constructor.name === 'Array'` and `navigator.plugins instanceof PluginArray` is `false` — sannysoft and incolumitas both probe these.
-- `navigator.webdriver` **deleted from `Navigator.prototype`** (R4 + R6): when `Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver')` returns a `configurable: true` descriptor (the typical case under Web IDL §3.7.6), we `delete Navigator.prototype.webdriver` outright — matching the state real Chrome reaches with `--disable-blink-features=AutomationControlled` working correctly. After the delete: `'webdriver' in navigator === false`, `navigator.webdriver === undefined`, `Object.keys(navigator)` excludes it. Fallbacks: non-configurable descriptor → undefined-getter with `enumerable: false`; sub-frame edge case where the property is on the instance not the prototype → undefined-getter on instance.
-- **`Worker` / `SharedWorker` / `navigator.serviceWorker.register` constructor wrap** (R3): top-frame-only (gated by `if (window === window.top)`). Each new worker's `scriptURL` is wrapped via:
+- **`Worker` / `SharedWorker` constructor wrap** (R3): top-frame-only (gated by `if (window === window.top)`). Each new `blob:` / `data:` worker's `scriptURL` is wrapped via:
   ```javascript
   const wrapper = "<inlined worker stealth body>;importScripts(<originalURL>);";
   return new OrigWorker(URL.createObjectURL(new Blob([wrapper])), options);
@@ -431,7 +429,6 @@ The Cloudflare Turnstile / hCaptcha challenge runs inside a cross-origin iframe 
 | **R1 — CDP `Emulation.setUserAgentOverride` + UA-CH brands** | active | **skipped** | yes — CDP override propagates to all frames in target |
 | **R3 — `Worker` / `SharedWorker` / SW.register constructor wrap** (in main init script) | active | **skipped** (whole script is) | self-gated to top frame |
 | **R3 — `page.on('worker')` post-spawn injection** | active | **skipped** | yes — `page.workers` includes workers spawned by cross-origin iframes |
-| **R6 — main-frame `delete Navigator.prototype.webdriver`** via `page.evaluate` + `framenavigated` re-apply | covered by main init script | active | **no** — JS execution contexts are per-frame, so cross-origin iframes are untouched |
 | Anchored CDP session for UA override (`setattr(page, "_bridgic_uad_cdp", sess)`) | yes | **skipped** | n/a (lifecycle) |
 | `Debugger.setSkipAllPauses` | active | active | no — per-target CDP session |
 
@@ -502,13 +499,14 @@ detector code (sync):           bridgic (async):
 The constructor wrap fixes the race by injecting our patch at *worker construction* time, not after spawn. The wrap detects string/URL `scriptURL` and replaces it with a blob URL whose first instruction is our stealth body, followed by `importScripts(originalURL)`:
 
 ```
-new Worker(externalURL)
+new Worker(blobOrDataURL)
    │
    ▼
 construct trap intercepts
    │
    ▼
-build wrapper = `<stealth body>;importScripts("<externalURL>");`
+build wrapper = `<stealth body>;importScripts("<url>");`   (classic)
+             or `import "<stealth blob>";import "<url>";`  (module)
    │
    ▼
 new Worker(URL.createObjectURL(new Blob([wrapper])))
@@ -522,19 +520,22 @@ then importScripts the original code → detector runs on patched values
 
 The wrap is gated by both `self._headless` (R1/R3 mode gate) **and** `if (window === window.top)` (so even if the main script accidentally runs in an iframe, the wrap doesn't). Falls through transparently on non-string `scriptURL` or any throw.
 
-**Same-origin filter** (added after a reCAPTCHA v3 regression). The wrap only intercepts `blob:`, `data:`, and same-origin `scriptURL`s. Cross-origin URLs (e.g. `https://www.gstatic.com/recaptcha/...js`) pass through to the original `Worker` constructor unchanged.
+**Module workers.** A `type: "module"` worker cannot call `importScripts`, so its wrapper is `import "<stealth blob>"; import "<target>";` - static imports evaluate in order, so stealth still runs first, and the target's own relative imports resolve against its real URL. Before this, every module worker (e.g. pdf.js 4's `pdf.worker.mjs`) died under stealth and pdf.js fell back to a main-thread "fake worker".
 
-Why this is necessary: our wrapper does `importScripts(originalURL)` from inside a same-origin blob worker. For a cross-origin `originalURL` this fails CORS unless the cross-origin host serves `Access-Control-Allow-Origin: *` — most don't. A failed `importScripts` silently kills the worker, so any library that depends on a token / message from that worker hangs forever (reCAPTCHA v3's `grecaptcha.execute()` Promise never resolves, observed during headless verification).
+**Revoked blob URLs.** Libraries commonly revoke the URL right after `new Worker(url)` (Vite inline workers do), while the wrapper only fetches it later, from inside the worker. `URL.createObjectURL` / `revokeObjectURL` are patched (via `_mkNative`) to keep a `blob URL -> Blob` map until revocation; the wrapper copies the Blob into its own URL at construct time. Wrapper URLs are cached per (script, type), which also keeps `SharedWorker` instances shared.
 
-Coverage cost is zero in practice: detector libraries (`incolumitas`, `fpscanner`, etc.) all build workers from inline `URL.createObjectURL(new Blob([code]))` — which is `blob:` and same-origin — so the filter still wraps everything we care about for fingerprint defense.
+**Only `blob:` / `data:` scripts are wrapped.** Wrapping a worker loaded from a real URL makes its base URL and `self.location` the wrapper's `blob:`, which breaks every relative path inside it (`fetch('/api')`, XHR, `importScripts('x.js')`) and exposes a `blob:` location. Cross-origin URLs additionally fail CORS (`importScripts(crossOriginURL)` - reCAPTCHA v3's `grecaptcha.execute()` hung forever). URL-loaded workers therefore run untouched and get the stealth body via post-start CDP injection (`_arm_worker_stealth`, `_arm_service_worker_stealth`), accepting that it is not first-line. Detector libraries (`incolumitas`, `fpscanner`, ...) build workers from inline `URL.createObjectURL(new Blob([code]))`, so they stay covered race-free.
+
+**Service workers are never wrapped**: browsers reject `blob:` service worker scripts outright ("The URL protocol of the script ... is not supported"), so the former `register` wrapper could only break registration.
 
 ```javascript
 const _bridgicWorkerWrapSafe = (scriptURL) => {
   try {
     const u = String(scriptURL);
-    if (u.startsWith('blob:') || u.startsWith('data:')) return true;
-    return new URL(u, location.href).origin === location.origin;
-  } catch (_) { return false; }
+    return u.startsWith('blob:') || u.startsWith('data:');
+  } catch (_) {
+    return false;
+  }
 };
 ```
 
@@ -552,14 +553,14 @@ Before `launch_persistent_context` is called, `Browser._ensure_pdf_download_pref
 
 `Browser._setup_print_intercept(context)` is called in `_start()` for all launch modes (CDP, persistent, ephemeral), after context creation:
 
-1. `context.expose_binding("__bridgicPrint__", self._handle_print_trigger)` — exposes an async Python handler callable from JS.
-2. `context.add_init_script(...)` — overrides `window.print` to call `window.__bridgicPrint__()`, gated to `window === window.top` so cross-origin challenge iframes (Cloudflare Turnstile etc.) keep their native `window.print`.
+1. `context.add_init_script(...)` — overrides `window.print` with `function print() { console.debug(<token>) }`, gated to `window === window.top` so cross-origin challenge iframes (Cloudflare Turnstile etc.) keep their native `window.print`. `<token>` is `__bridgic_print__:<random hex>`, generated per `Browser`.
+2. `context.on("console", ...)` — when a `debug` message equals the token, schedules `_save_print_pdf(msg.page)`.
 
-`_handle_print_trigger` receives the Playwright `source` dict (contains `page`), calls `page.pdf(path=...)`, and appends a `DownloadedFile` with `file_type="pdf"` to `self._download_manager._downloaded_files` so agents find it via `browser.downloaded_files`.
+`_save_print_pdf` calls `page.pdf(path=...)` and appends a `DownloadedFile` with `file_type="pdf"` to `self._download_manager._downloaded_files` so agents find it via `browser.downloaded_files`.
 
-Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` is set; a `tempfile.mkstemp` path otherwise.
+Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` is set; a `tempfile.mkstemp` path otherwise (and with no `downloads_path` there is no DownloadManager to record it).
 
-**Iframe-safety**: `add_init_script` runs in all frames including cross-origin iframes. The `window === window.top` guard means the override only activates in the main frame. The `__bridgicPrint__` binding itself is injected into all frames by Playwright, but this is harmless — Cloudflare Turnstile does not probe for extra global functions.
+**Iframe-safety — why not `expose_binding`**: the first implementation used `context.expose_binding("__bridgicPrint__", ...)`. Playwright installs an exposed binding into **every** frame, including Cloudflare's cross-origin challenge iframe, and Cloudflare detects it: in headed mode the scrapingcourse.com managed challenge stopped clearing (0.1.0–0.1.1 regression; 0.0.5, which had no print intercept, cleared it in ~7s). Measured in isolation, binding-only failed 2/2 and the top-frame override alone passed 2/2. A console listener injects nothing into any frame. `add_init_script` itself still runs in all frames, but the script body is a no-op outside the top frame. `tests/integration/test_print_intercept.py` asserts no bridgic global appears in the top frame or a child frame.
 
 ## CLI Architecture — Detailed Implementation
 
@@ -575,7 +576,7 @@ Save path: `self._downloads_path / "print-<timestamp>.pdf"` if `downloads_path` 
 - Signal handling uses `loop.add_signal_handler()` (asyncio-safe).
 
 ### Commands (`_commands.py`)
-- 68 Click commands in 15 sections via `SectionedGroup`.
+- 69 Click commands in 15 sections via `SectionedGroup`.
 - `scroll` uses `--dy`/`--dx` options (not positional) to support negative values.
 - `screenshot`/`pdf`/`upload`/`storage-save`/`storage-load`/`trace-stop` call `os.path.abspath()` on the client side before sending (daemon cwd may differ).
 - `snapshot` supports `-i`/`--interactive`, `-f/-F`/`--full-page/--no-full-page`, `-l`/`--limit` (default 10000), and `-s`/`--file` (overflow file path); it delegates to `browser.get_snapshot_text()`.

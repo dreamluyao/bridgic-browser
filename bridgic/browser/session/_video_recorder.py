@@ -189,6 +189,91 @@ def _find_ffmpeg() -> str:
 
 
 # ---------------------------------------------------------------------------
+# Encoder selection
+# ---------------------------------------------------------------------------
+
+# Playwright's bundled ffmpeg builds disagree on which WebM encoder they ship:
+# ffmpeg-1011 (Playwright <= 1.6x) has only VP8 (``libvpx``), ffmpeg-1013
+# (Playwright 1.64, whose own recorder moved to VP9) has only ``libvpx-vp9``.
+# Hard-coding either encoder makes ffmpeg exit at startup ("Unknown encoder")
+# and the recording is silently lost, so probe the binary actually chosen.
+#
+# Both argument sets target legible text rather than raw speed (see start()).
+# VP9 uses deadline=realtime/cpu-used 6: measured on 1600x900 full-motion
+# test video it encodes ~4x faster than real time with higher SSIM (0.9963)
+# than the VP8 settings below (0.9948); VP9 "good" mode was 1.3-1.7x slower
+# than real time, which would back the frame pipe up.
+_VP9_ARGS = [
+    "-c:v", "libvpx-vp9",
+    "-qmin", "0", "-qmax", "30",
+    "-crf", "4",
+    "-deadline", "realtime",
+    "-cpu-used", "6",
+    "-row-mt", "1",
+    "-b:v", "5M",
+    "-threads", "2",
+]
+_VP8_ARGS = [
+    "-c:v", "vp8",
+    "-qmin", "0", "-qmax", "30",
+    "-crf", "4",
+    "-deadline", "good",
+    "-speed", "2",
+    "-b:v", "5M",
+    "-threads", "2",
+]
+
+_encoder_args_cache: dict = {}
+
+
+def _parse_encoders(listing: str) -> set:
+    """Encoder names from ``ffmpeg -encoders`` output (second column)."""
+    names = set()
+    for line in listing.splitlines():
+        parts = line.split()
+        if (
+            len(parts) >= 2
+            and parts[1] != "="  # legend lines: " V..... = Video"
+            and re.fullmatch(r"[VAS.][F.][S.][X.][B.][D.]", parts[0])
+        ):
+            names.add(parts[1])
+    return names
+
+
+def _choose_encoder_args(encoders: set) -> List[str]:
+    if "libvpx-vp9" in encoders:
+        return list(_VP9_ARGS)
+    if "libvpx" in encoders or "vp8" in encoders:
+        return list(_VP8_ARGS)
+    # Unknown build: keep the historical VP8 choice; ffmpeg's stderr (logged
+    # on finalize) will say why if it is missing too.
+    return list(_VP8_ARGS)
+
+
+async def _encoder_args_for(ffmpeg_path: str) -> List[str]:
+    """Return the WebM encoder arguments this ffmpeg binary supports (cached)."""
+    cached = _encoder_args_cache.get(ffmpeg_path)
+    if cached is not None:
+        return list(cached)
+    encoders: set = set()
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            ffmpeg_path, "-hide_banner", "-encoders",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+        encoders = _parse_encoders(out.decode("utf-8", errors="replace"))
+    except Exception as e:
+        logger.debug("[VideoRecorder] ffmpeg -encoders probe failed: %s", e)
+    args = _choose_encoder_args(encoders)
+    if encoders:
+        _encoder_args_cache[ffmpeg_path] = args
+    logger.debug("[VideoRecorder] %s -> encoder %s", ffmpeg_path, args[1])
+    return list(args)
+
+
+# ---------------------------------------------------------------------------
 # Empty-recording fallback frame
 # ---------------------------------------------------------------------------
 
@@ -413,6 +498,7 @@ class VideoRecorder:
     async def start(self) -> None:
         """Start recording: spawn ffmpeg, then start the CDP screencast."""
         ffmpeg_path = _find_ffmpeg()
+        encoder_args = await _encoder_args_for(ffmpeg_path)
         os.makedirs(os.path.dirname(self._output_path) or ".", exist_ok=True)
 
         w, h = self._width, self._height
@@ -429,7 +515,9 @@ class VideoRecorder:
         #   -f image2pipe        read an image stream from stdin
         #   -c:v mjpeg           input is a JPEG stream
         # Output:
-        #   -c:v vp8             VP8-encoded WebM
+        #   encoder_args         VP9 or VP8 WebM, whichever this ffmpeg ships
+        #                        (see _encoder_args_for); values below are the
+        #                        VP8 set, VP9 mirrors them with realtime speed
         #   -b:v 5M              5 Mbps target — enough headroom for crisp
         #                        text at typical 1280×800 viewports
         #   -crf 4               constant-rate factor (0 = best, 63 = worst);
@@ -464,13 +552,7 @@ class VideoRecorder:
             "-i", "pipe:0",
             "-y", "-an",
             "-r", str(_FPS),
-            "-c:v", "vp8",
-            "-qmin", "0", "-qmax", "30",
-            "-crf", "4",
-            "-deadline", "good",
-            "-speed", "2",
-            "-b:v", "5M",
-            "-threads", "2",
+            *encoder_args,
             "-vf", f"scale={w}:{h}",
             self._output_path,
         ]

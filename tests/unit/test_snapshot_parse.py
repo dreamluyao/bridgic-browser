@@ -2559,7 +2559,7 @@ class TestIframeHandling:
         locator = gen.get_locator_from_ref_async(page, "a1b2c3d4", refs)
 
         assert locator is scoped_locator
-        page.frame_locator.assert_called_once_with("iframe")
+        page.frame_locator.assert_called_once_with("iframe, frame")
         frame_locator_obj.nth.assert_called_once_with(0)
         nth_frame.get_by_role.assert_called_once_with("button", name="Go", exact=True)
         page.get_by_role.assert_not_called()
@@ -2613,7 +2613,7 @@ class TestIframeHandling:
 
         gen.get_locator_from_ref_async(page, "a1b2c3d4", refs)
 
-        page.frame_locator.assert_called_once_with("iframe")
+        page.frame_locator.assert_called_once_with("iframe, frame")
         frame_locator_obj.nth.assert_called_once_with(1)
 
     def test_iframe_text_leaf_role_uses_frame_get_by_text(
@@ -2673,7 +2673,7 @@ class TestIframeHandling:
         locator = gen.get_locator_from_ref_async(page, "a1b2c3d4", refs)
 
         assert locator is nth_locator
-        page.frame_locator.assert_called_once_with("iframe")
+        page.frame_locator.assert_called_once_with("iframe, frame")
         frame_locator_obj.nth.assert_called_once_with(0)
         nth_frame.get_by_role.assert_called_once_with("button", name="OK", exact=True)
         base_locator.nth.assert_called_once_with(2)
@@ -2902,9 +2902,9 @@ class TestIframeHandling:
         locator = gen.get_locator_from_ref_async(page, "a1b2c3d4", refs)
 
         assert locator is scoped_locator
-        page.frame_locator.assert_called_once_with("iframe")
+        page.frame_locator.assert_called_once_with("iframe, frame")
         outer_fl.nth.assert_called_once_with(0)
-        outer_nth.frame_locator.assert_called_once_with("iframe")
+        outer_nth.frame_locator.assert_called_once_with("iframe, frame")
         inner_fl.nth.assert_called_once_with(0)
         inner_nth.get_by_role.assert_called_once_with("button", name="Play", exact=True)
 
@@ -3668,147 +3668,35 @@ class TestPlaywrightRefStorage:
 
 
 # ---------------------------------------------------------------------------
-# _fallback_accessibility_snapshot — private-API absent degradation path
+# page_snapshot_for_ai — public aria_snapshot(mode="ai") call
 # ---------------------------------------------------------------------------
-# When Playwright's internal ``snapshotForAI`` is unavailable (pinned version
-# drift, upstream rename), ``page_snapshot_for_ai`` falls back to
-# ``page.accessibility.snapshot()`` and YAML-renders the tree. The output
-# carries no ``[ref=<playwright_ref>]`` suffix, which means the aria-ref fast
-# path is disabled for the rest of the session — this is a documented
-# degradation, not a bug, but the rendering itself must still be correct.
+# Playwright 1.61+ removed the private ``snapshotForAI`` protocol command and
+# exposes the same output via the public ``page.aria_snapshot(mode="ai")``.
 
-class TestFallbackAccessibilitySnapshot:
-    """Tests for ``SnapshotGenerator._fallback_accessibility_snapshot``."""
+class TestPageSnapshotForAI:
+    """Tests for ``SnapshotGenerator.page_snapshot_for_ai``."""
 
     @pytest.mark.asyncio
-    async def test_empty_tree_returns_empty_string(self, gen: SnapshotGenerator) -> None:
-        page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(return_value=None)
-
-        result = await gen._fallback_accessibility_snapshot(page)
-
-        assert result == ""
-
-    @pytest.mark.asyncio
-    async def test_snapshot_exception_returns_empty_string(
-        self, gen: SnapshotGenerator
-    ) -> None:
-        """accessibility.snapshot() raising is a graceful-degradation path too."""
-        page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(side_effect=RuntimeError("boom"))
-
-        result = await gen._fallback_accessibility_snapshot(page)
-
-        assert result == ""
-
-    @pytest.mark.asyncio
-    async def test_simple_tree_renders_role_and_name(
+    async def test_calls_public_aria_snapshot_in_ai_mode(
         self, gen: SnapshotGenerator
     ) -> None:
         page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(return_value={
-            "role": "WebArea",
-            "name": "Home",
-            "children": [
-                {"role": "button", "name": "Submit", "children": []},
-                {"role": "link", "name": "About", "children": []},
-            ],
-        })
+        page.aria_snapshot = AsyncMock(return_value='- button "Go" [ref=e2]')
 
-        result = await gen._fallback_accessibility_snapshot(page)
+        result = await gen.page_snapshot_for_ai(page)
 
-        # Match the snapshotForAI YAML shape: ``- role "name"`` lines.
-        assert '- WebArea "Home"' in result
-        assert '- button "Submit"' in result
-        assert '- link "About"' in result
-        # Children are indented under the root.
-        lines = result.split("\n")
-        assert lines[0] == '- WebArea "Home"'
-        assert lines[1].startswith("  - ")
+        assert result == '- button "Go" [ref=e2]'
+        page.aria_snapshot.assert_awaited_once()
+        assert page.aria_snapshot.await_args.kwargs["mode"] == "ai"
 
     @pytest.mark.asyncio
-    async def test_nameless_node_renders_role_only(
+    async def test_none_result_becomes_empty_string(
         self, gen: SnapshotGenerator
     ) -> None:
-        """When ``name`` is missing/empty, emit ``- role`` without quotes."""
         page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(return_value={
-            "role": "generic",
-            "children": [
-                {"role": "paragraph", "children": []},
-            ],
-        })
+        page.aria_snapshot = AsyncMock(return_value=None)
 
-        result = await gen._fallback_accessibility_snapshot(page)
-
-        assert "- generic" in result
-        assert "- paragraph" in result
-        # No accidental empty quotes.
-        assert 'generic ""' not in result
-
-    @pytest.mark.asyncio
-    async def test_missing_role_defaults_to_generic(
-        self, gen: SnapshotGenerator
-    ) -> None:
-        """Nodes without a ``role`` key should not crash — default to ``generic``."""
-        page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(return_value={
-            "name": "orphan", "children": [],
-        })
-
-        result = await gen._fallback_accessibility_snapshot(page)
-
-        assert '- generic "orphan"' in result
-
-    @pytest.mark.asyncio
-    async def test_deeply_nested_indentation_scales(
-        self, gen: SnapshotGenerator
-    ) -> None:
-        """Each level adds two spaces of indent — matches snapshotForAI output."""
-        page = MagicMock()
-        page.accessibility = MagicMock()
-        # 4-deep tree
-        tree: Dict[str, Any] = {"role": "A", "children": [
-            {"role": "B", "children": [
-                {"role": "C", "children": [
-                    {"role": "D", "children": []},
-                ]},
-            ]},
-        ]}
-        page.accessibility.snapshot = AsyncMock(return_value=tree)
-
-        result = await gen._fallback_accessibility_snapshot(page)
-        lines = result.split("\n")
-
-        assert lines[0].lstrip() == "- A"
-        assert lines[0].startswith("- ")              # depth 0
-        assert lines[1].startswith("  - ")            # depth 1
-        assert lines[2].startswith("    - ")          # depth 2
-        assert lines[3].startswith("      - ")        # depth 3
-
-    @pytest.mark.asyncio
-    async def test_no_playwright_ref_suffix_emitted(
-        self, gen: SnapshotGenerator
-    ) -> None:
-        """The fallback MUST NOT emit ``[ref=...]`` — that signal only comes
-        from Playwright's private snapshotForAI API. The docstring loudly
-        documents that this degrades get_element_by_ref to the CSS-rebuild
-        path; this test pins the absence of ``[ref=`` to catch future regressions.
-        """
-        page = MagicMock()
-        page.accessibility = MagicMock()
-        page.accessibility.snapshot = AsyncMock(return_value={
-            "role": "button", "name": "Go", "children": [],
-        })
-
-        result = await gen._fallback_accessibility_snapshot(page)
-
-        assert "[ref=" not in result
+        assert await gen.page_snapshot_for_ai(page) == ""
 
 
 # ---------------------------------------------------------------------------
@@ -4123,7 +4011,7 @@ class TestDetectPasswordRefs:
         result = await gen._detect_password_refs(page, refs)
 
         assert result == {"abc12345"}
-        page.frame_locator.assert_called_once_with("iframe")
+        page.frame_locator.assert_called_once_with("iframe, frame")
         frame_locator.nth.assert_called_once_with(0)
 
     @pytest.mark.asyncio
@@ -4141,3 +4029,37 @@ class TestDetectPasswordRefs:
         result = await gen._detect_password_refs(page, refs)
 
         assert result == set()
+
+    @pytest.mark.asyncio
+    async def test_evaluate_is_bounded_by_password_check_timeout(self, gen: SnapshotGenerator) -> None:
+        """Without a timeout, a textbox removed after the aria snapshot makes
+        Playwright auto-wait its 30 s default (closing-dialog stall)."""
+        from bridgic.browser import _timeouts
+        refs = {
+            "abc12345": RefData(selector="", role="textbox", name="Page", playwright_ref="e5"),
+        }
+        page = MagicMock()
+        loc = MagicMock()
+        loc.evaluate = AsyncMock(return_value=False)
+        page.locator.return_value = loc
+
+        await gen._detect_password_refs(page, refs)
+
+        assert loc.evaluate.await_args.kwargs["timeout"] == _timeouts.PASSWORD_CHECK_MS
+
+    @pytest.mark.asyncio
+    async def test_timeout_is_logged_at_warning(self, gen: SnapshotGenerator, caplog) -> None:
+        from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+        refs = {
+            "abc12345": RefData(selector="", role="textbox", name="Page", playwright_ref="e5"),
+        }
+        page = MagicMock()
+        loc = MagicMock()
+        loc.evaluate = AsyncMock(side_effect=PlaywrightTimeoutError("Timeout 1000ms exceeded"))
+        page.locator.return_value = loc
+
+        with caplog.at_level("WARNING", logger="bridgic.browser.session._snapshot"):
+            result = await gen._detect_password_refs(page, refs)
+
+        assert result == set()
+        assert any("no longer resolvable" in r.message for r in caplog.records)

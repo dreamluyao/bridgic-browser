@@ -23,9 +23,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+DOWNLOAD_STATUSES = ("downloading", "completed", "failed", "canceled")
+
+
 @dataclass
 class DownloadedFile:
-    """Information about a downloaded file."""
+    """Information about a downloaded file.
+
+    ``status`` is one of ``"downloading"``, ``"completed"``, ``"failed"``
+    (``error`` says why, e.g. a network error) or ``"canceled"``. ``path`` is
+    where the file is (or will be, while downloading) saved. ``source`` is
+    ``"download"`` for a browser download and ``"print"`` for a PDF produced
+    by an intercepted ``window.print()``.
+    """
 
     url: str
     path: str
@@ -34,6 +44,10 @@ class DownloadedFile:
     file_type: Optional[str] = None  # e.g., 'pdf', 'zip', 'docx'
     mime_type: Optional[str] = None  # e.g., 'application/pdf'
     suggested_filename: Optional[str] = None  # Original suggested name
+    status: str = "completed"
+    error: Optional[str] = None
+    source: str = "download"
+    started_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -133,8 +147,11 @@ class DownloadManager:
             fallback.mkdir(parents=True, exist_ok=True)
             self._config.downloads_path = fallback
 
-        # Track downloaded files
+        # Track downloaded files (completed only - the long-standing contract
+        # of `downloaded_files`) and every download incl. in-progress /
+        # failed ones (`downloads`). Completed entries are the same objects.
         self._downloaded_files: List[DownloadedFile] = []
+        self._downloads: List[DownloadedFile] = []
         self._pending_downloads: Dict[str, "Download"] = {}
         self._attached_contexts: List["BrowserContext"] = []
         # Track handlers for cleanup
@@ -157,6 +174,11 @@ class DownloadManager:
     def downloaded_files(self) -> List[DownloadedFile]:
         """Get list of all downloaded files in this session."""
         return self._downloaded_files.copy()
+
+    @property
+    def downloads(self) -> List[DownloadedFile]:
+        """Every download seen this session, with its current ``status``."""
+        return self._downloads.copy()
 
     def attach_to_context(self, context: "BrowserContext") -> None:
         """Attach download handler to a browser context.
@@ -300,16 +322,34 @@ class DownloadManager:
         # Track pending download
         self._pending_downloads[url] = download
 
+        # Sanitise filename to prevent path traversal and Windows-illegal chars.
+        safe_filename = self._sanitize_filename(suggested_filename)
+        # Recorded as soon as the download starts, so callers can see it in
+        # progress and see failures, not only finished files.
+        record = DownloadedFile(
+            url=url,
+            path="",
+            file_name=safe_filename,
+            file_size=0,
+            file_type=self._get_file_type(safe_filename),
+            suggested_filename=suggested_filename,
+            status="downloading",
+        )
+        self._downloads.append(record)
+
         try:
             if not self._config.auto_save:
                 # Just wait for download without saving
                 path = await download.path()
                 if path:
                     logger.info(f"Download completed (temp): {path}")
+                    record.path = str(path)
+                    record.file_size = Path(path).stat().st_size if Path(path).exists() else 0
+                    record.status = "completed"
+                else:
+                    record.status = "failed"
+                    record.error = await self._failure_reason(download) or "no file was produced"
                 return
-
-            # Sanitise filename to prevent path traversal and Windows-illegal chars.
-            safe_filename = self._sanitize_filename(suggested_filename)
 
             # Generate unique filename if needed
             target_filename = self._get_unique_filename(
@@ -330,22 +370,18 @@ class DownloadManager:
                 target_filename = "download"
                 target_path = self._config.downloads_path / target_filename
 
-            # Save with correct filename
+            record.file_name = target_filename
+            record.file_type = self._get_file_type(target_filename)
+            record.path = str(target_path)
+
+            # Save with correct filename (waits for the download to finish)
             await download.save_as(str(target_path))
 
             # Get file info
             file_size = target_path.stat().st_size if target_path.exists() else 0
-            file_type = self._get_file_type(target_filename)
-
-            # Create download record
-            downloaded_file = DownloadedFile(
-                url=url,
-                path=str(target_path),
-                file_name=target_filename,
-                file_size=file_size,
-                file_type=file_type,
-                suggested_filename=suggested_filename,
-            )
+            record.file_size = file_size
+            record.status = "completed"
+            downloaded_file = record
 
             self._downloaded_files.append(downloaded_file)
             logger.info(f"Download saved: {target_path} ({file_size} bytes)")
@@ -371,17 +407,29 @@ class DownloadManager:
         except asyncio.CancelledError:
             # Cancellation is part of detach/close lifecycle. Do not treat
             # it as a download failure, and do not attempt download.failure().
+            if record.status == "downloading":
+                record.status = "canceled"
+                record.error = "stopped before it finished (tab or browser closed)"
             raise
         except Exception as e:
             logger.error(f"Download failed: {suggested_filename} - {e}")
-            # Try to get failure reason
-            failure = await download.failure()
+            # Try to get failure reason (e.g. "canceled", net::ERR_...)
+            failure = await self._failure_reason(download)
             if failure:
                 logger.error(f"Download failure reason: {failure}")
+            record.status = "canceled" if failure == "canceled" else "failed"
+            record.error = failure or f"{type(e).__name__}: {e}"
 
         finally:
             # Remove from pending
             self._pending_downloads.pop(url, None)
+
+    @staticmethod
+    async def _failure_reason(download: "Download") -> Optional[str]:
+        try:
+            return await asyncio.wait_for(download.failure(), timeout=5.0)
+        except Exception:
+            return None
 
     @staticmethod
     def _get_unique_filename(
@@ -549,6 +597,7 @@ class DownloadManager:
     def clear_history(self) -> None:
         """Clear the download history."""
         self._downloaded_files.clear()
+        self._downloads.clear()
 
     def get_downloads_by_type(self, file_type: str) -> List[DownloadedFile]:
         """Get all downloads of a specific file type.

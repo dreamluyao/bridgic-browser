@@ -1,6 +1,8 @@
 """
 Unit tests verifying that the Browser class has all expected tool methods.
 """
+import asyncio
+import time
 import pytest
 from unittest.mock import AsyncMock, MagicMock
 from bridgic.browser.errors import StateError
@@ -20,7 +22,7 @@ EXPECTED_METHODS = [
     "scroll_element_into_view_by_ref",
     "mouse_move", "mouse_click", "mouse_drag", "mouse_down", "mouse_up", "mouse_wheel",
     "type_text", "key_down", "key_up", "fill_form",
-    "take_screenshot", "save_pdf",
+    "take_screenshot", "save_pdf", "get_downloads",
     "start_console_capture", "stop_console_capture", "get_console_messages",
     "start_network_capture", "stop_network_capture", "get_network_requests",
     "wait_for_network_idle",
@@ -79,6 +81,8 @@ def _make_browser_with_mock_page() -> tuple:
     browser._network_requests = {}
     browser._console_handlers = {}
     browser._network_handlers = {}
+    browser._network_extra_handlers = {}
+    browser._network_record_maps = {}
     browser._dialog_handlers = {}
     browser._tracing_state = {}
     browser._video_state = {}
@@ -99,6 +103,8 @@ def _make_browser_with_mock_page() -> tuple:
     # `page.close()` so the on-close listener defers fallback selection.
     # `__new__` skips Browser.__init__, so set it explicitly here.
     browser._explicitly_closing = set()
+    browser._last_download_at = {}
+    browser._background_tasks = set()
     browser._context = MagicMock()
     browser._page = MagicMock()
     # Owned-page tracking: in non-CDP modes every page is owned. By default
@@ -476,15 +482,13 @@ def test_mark_owned_idempotent_and_registers_listener():
     browser._mark_owned(p)
     assert p in browser._owned_pages
     assert browser._focus_stack == [p]
-    # Listener registered for cleanup on close.
-    p.on.assert_called_once()
-    args, _kwargs = p.on.call_args
-    assert args[0] == "close"
+    # Listeners registered: close (cleanup) + download (download-popup detection).
+    assert [c.args[0] for c in p.on.call_args_list] == ["close", "download"]
 
     # Second call must be a no-op (no duplicate listener, no duplicate stack push).
     browser._mark_owned(p)
     assert browser._focus_stack == [p]
-    assert p.on.call_count == 1
+    assert p.on.call_count == 2
 
 
 def test_mark_owned_handles_none():
@@ -595,6 +599,107 @@ async def test_popup_follow_disabled_keeps_self_page():
 
     assert browser._page is parent  # unchanged
     assert popup in browser._owned_pages  # still adopted
+
+
+# ---------------------------------------------------------------------------
+# Download-only popups: never followed; auto-closed after a grace period
+# ---------------------------------------------------------------------------
+
+def _download_popup(parent, *, url=""):
+    popup = _mock_owned_page("popup")
+    popup.opener = AsyncMock(return_value=parent)
+    popup.url = url
+    return popup
+
+
+@pytest.mark.asyncio
+async def test_documentless_popup_after_download_is_not_followed_and_closed(monkeypatch):
+    from bridgic.browser import _timeouts
+    monkeypatch.setattr(_timeouts, "DOWNLOAD_POPUP_CLOSE_GRACE_S", 0.0)
+    browser = _make_browser_with_mock_page()
+    parent = browser._page
+    browser._auto_follow_popups = True
+    browser._last_download_at[parent] = time.monotonic()  # opener just downloaded
+    popup = _download_popup(parent)
+
+    await browser._maybe_adopt_page(popup)
+    assert browser._page is parent           # not followed
+    assert popup in browser._owned_pages     # but still tracked
+
+    await asyncio.gather(*browser._background_tasks)
+    popup.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_documentless_popup_skips_close_if_chrome_already_closed_it(monkeypatch):
+    from bridgic.browser import _timeouts
+    monkeypatch.setattr(_timeouts, "DOWNLOAD_POPUP_CLOSE_GRACE_S", 0.0)
+    browser = _make_browser_with_mock_page()
+    parent = browser._page
+    browser._last_download_at[parent] = time.monotonic()
+    popup = _download_popup(parent)
+    popup.is_closed = MagicMock(return_value=True)
+
+    await browser._maybe_adopt_page(popup)
+    await asyncio.gather(*browser._background_tasks)
+    popup.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_documentless_popup_without_download_is_not_followed_nor_closed(monkeypatch):
+    from bridgic.browser import _timeouts
+    monkeypatch.setattr(_timeouts, "DOWNLOAD_POPUP_CLOSE_GRACE_S", 0.0)
+    browser = _make_browser_with_mock_page()
+    parent = browser._page
+    popup = _download_popup(parent)  # no download recorded for the opener
+
+    await browser._maybe_adopt_page(popup)
+    assert browser._page is parent
+    assert not browser._background_tasks
+    popup.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_about_blank_popup_is_still_followed():
+    """window.open() / about:blank popups have a document and must be followed."""
+    browser = _make_browser_with_mock_page()
+    parent = browser._page
+    browser._last_download_at[parent] = time.monotonic()
+    popup = _download_popup(parent, url="about:blank")
+
+    async def _fake_switch_video(_p):
+        pass
+    browser._switch_video_to_page = _fake_switch_video  # type: ignore[method-assign]
+
+    await browser._maybe_adopt_page(popup)
+    assert browser._page is popup
+
+
+def test_owned_page_download_records_timestamp_and_close_prunes_it():
+    browser = _make_browser_with_mock_page()
+    parent = browser._page
+    download = MagicMock()
+    download.page = parent
+    browser._on_owned_page_download(download)
+    assert parent in browser._last_download_at
+
+    browser._on_owned_page_close(parent)
+    assert parent not in browser._last_download_at
+
+
+@pytest.mark.asyncio
+async def test_get_page_title_times_out_to_url(monkeypatch):
+    from bridgic.browser import _timeouts
+    monkeypatch.setattr(_timeouts, "PAGE_TITLE_S", 0.05)
+    browser = _make_browser_with_mock_page()
+    page = MagicMock()
+    page.url = "https://example.com/x"
+
+    async def _hang():
+        await asyncio.sleep(10)
+    page.title = _hang
+
+    assert await browser._get_page_title(page) == "https://example.com/x"
 
 
 # U11
@@ -1153,3 +1258,51 @@ async def test_cdp_evaluate_on_element_stable_bbox_proceeds_normally():
     )
     assert result == "hello"
     mock_session.detach.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# window.print() interception must not inject anything into child frames
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_print_intercept_uses_no_exposed_binding():
+    """expose_binding lands in EVERY frame - incl. Cloudflare's challenge
+    iframe, which detects it (managed challenge never cleared in headed mode).
+    The intercept must signal via a top-frame-only init script + console."""
+    browser = _make_browser_with_mock_page()
+    context = MagicMock()
+    context.add_init_script = AsyncMock()
+    context.expose_binding = AsyncMock()
+
+    await browser._setup_print_intercept(context)
+
+    context.expose_binding.assert_not_awaited()
+    script = context.add_init_script.await_args.args[0]
+    assert script.startswith("if (window === window.top)")
+    assert browser._print_token in script
+    assert context.on.call_args.args[0] == "console"
+
+
+@pytest.mark.asyncio
+async def test_print_console_token_triggers_pdf_only_for_exact_debug_token():
+    browser = _make_browser_with_mock_page()
+    context = MagicMock()
+    context.add_init_script = AsyncMock()
+    await browser._setup_print_intercept(context)
+    on_console = context.on.call_args.args[1]
+    saved = []
+
+    async def _fake_save(page):
+        saved.append(page)
+    browser._save_print_pdf = _fake_save  # type: ignore[method-assign]
+
+    def _msg(type_, text):
+        m = MagicMock()
+        m.type, m.text, m.page = type_, text, browser._page
+        return m
+
+    on_console(_msg("log", browser._print_token))          # wrong level
+    on_console(_msg("debug", "__bridgic_print__:other"))   # wrong token
+    on_console(_msg("debug", browser._print_token))        # the real signal
+    await asyncio.gather(*list(browser._background_tasks))
+    assert saved == [browser._page]

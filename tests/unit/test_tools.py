@@ -192,6 +192,8 @@ def mock_browser():
     browser._network_requests = {}
     browser._console_handlers = {}
     browser._network_handlers = {}
+    browser._network_extra_handlers = {}
+    browser._network_record_maps = {}
     browser._dialog_handlers = {}
     browser._tracing_state = {}
     browser._video_state = {}
@@ -2056,7 +2058,7 @@ class TestBrowserToolSetBuilder:
         from bridgic.browser.tools import BrowserToolSetBuilder, ToolCategory
 
         browser = MagicMock()
-        for name in ("take_screenshot", "save_pdf"):
+        for name in ("take_screenshot", "save_pdf", "get_downloads"):
             method = MagicMock()
             method.__name__ = name
             method.__doc__ = f"Mock {name} method."
@@ -2064,7 +2066,7 @@ class TestBrowserToolSetBuilder:
 
         builder = BrowserToolSetBuilder.for_categories(browser, ToolCategory.CAPTURE)
         names = {spec.to_tool().name for spec in builder.build()["tool_specs"]}
-        assert names == {"take_screenshot", "save_pdf"}
+        assert names == {"take_screenshot", "save_pdf", "get_downloads"}
 
     def test_for_categories_accepts_string_aliases(self):
         """String aliases should map to ToolCategory values."""

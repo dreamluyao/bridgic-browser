@@ -50,7 +50,7 @@ bridgic-browser close
 | Keyboard | `press`, `type`, `key-down`, `key-up` |
 | Mouse | `scroll`, `mouse-click`, `mouse-move`, `mouse-drag`, `mouse-down`, `mouse-up` |
 | Wait | `wait`, `wait-element` |
-| Capture | `screenshot`, `pdf` |
+| Capture | `screenshot`, `pdf`, `downloads` |
 | Network | `network-start`, `network`, `network-stop`, `wait-network` |
 | Dialog | `dialog-setup`, `dialog`, `dialog-remove` |
 | Storage | `cookies`, `cookie-set`, `cookies-clear`, `storage-save`, `storage-load` |
@@ -77,6 +77,10 @@ bridgic-browser fill @d6a530b4 "hello@example.com" --submit
 # Fill a password: --secret keeps the value out of the response and bridgic's logs
 # (also on `type` and `fill-form`). Your shell history still records it.
 bridgic-browser fill @1f79fe5e "s3cret" --secret
+
+# Date pickers / masked fields that break on a value set all at once:
+# --slowly types one key at a time; --no-clear keeps the field's current text
+bridgic-browser fill @7c2e91aa "01/15/2026" --slowly
 
 # Snapshot only interactive elements
 bridgic-browser snapshot -i
@@ -105,8 +109,12 @@ bridgic-browser wait-element button Continue --state enabled --timeout 20
 # Network capture flow
 bridgic-browser network-start
 bridgic-browser open https://example.com
-bridgic-browser network
+bridgic-browser network            # JSON incl. response "status" (and "failure" for failed requests)
+bridgic-browser network --bodies   # + response bodies of document/XHR/fetch text responses (e.g. IDs an API returns)
 bridgic-browser network-stop
+
+# Downloads: status + local path of every download (and window.print() PDFs)
+bridgic-browser downloads
 
 # Dialog handling
 bridgic-browser dialog-setup --action accept
@@ -171,8 +179,8 @@ For how to enable CDP on the target Chrome (Chrome 144+ `chrome://inspect/#remot
 - **`eval-on` CODE must be an arrow or named function** that accepts the element as its argument:
   - `bridgic-browser eval-on @8d4b03a9 "(el) => el.textContent"` ✓
   - `bridgic-browser eval-on @8d4b03a9 "el.textContent"` ✗ (not a function)
-- **PDF links download automatically — unless the session is ephemeral**: the viewer is disabled by a preference written into the persistent profile at launch, so it applies to the default persistent session. Start with `--clear-user-data` (or `{"clear_user_data": true}`) and the preference is never written: the viewer opens and nothing downloads. On the persistent session, clicking a PDF link saves the file to `~/Downloads` (non-CDP) or the configured `downloads_path`.
-- **`window.print()` is intercepted**: pages that call `window.print()` never show a print dialog. The output is silently saved as `print-YYYYMMDD-HHMMSS.pdf` in the configured `downloads_path` (or a temp file if unset). In headless mode, `window.print()` would otherwise be a silent no-op.
+- **PDF links download automatically — unless the session is ephemeral**: the viewer is disabled by a preference written into the persistent profile at launch, so it applies to the default persistent session. Start with `--clear-user-data` (or `{"clear_user_data": true}`) and the preference is never written: the viewer opens and nothing downloads. On the persistent session, clicking a PDF link saves the file to `~/Downloads` (non-CDP) or the configured `downloads_path`; `bridgic-browser downloads` shows that folder and each file's status and path.
+- **`window.print()` is intercepted**: pages that call `window.print()` never show a print dialog. The output is silently saved as `print-YYYYMMDD-HHMMSS.pdf` in the downloads folder (or a temp file if none is set) and listed by `downloads` with `source=print`. In headless mode, `window.print()` would otherwise be a silent no-op.
 
 ## When to Load Other References
 

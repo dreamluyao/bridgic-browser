@@ -19,7 +19,7 @@ Short reference for the main session and download APIs. For tool lists and selec
 | `browser.get_current_page_url()` | Get current page URL string, or `None` if no page is open. (sync) |
 | `browser.get_config()` | Return dict of all current browser configuration options. |
 | `browser.download_manager` | `DownloadManager` instance (after `start()`) when `downloads_path` is set **and** the active pipeline uses it (non-CDP / CDP-owned). In **CDP-borrowed** mode the download manager is intentionally not attached — see [CdpDownloadRenamer](#cdp-borrowed-downloads-cdpdownloadrenamer). |
-| `browser.downloaded_files` | Shortcut for `browser.download_manager.downloaded_files`. Returns `[]` if no download manager (including CDP-borrowed). |
+| `browser.downloads` | Every download this session, oldest first, as `DownloadedFile` with `.status` (`"downloading"` / `"completed"` / `"failed"` / `"canceled"`), `.error`, `.path`, `.file_size`, `.source` (`"download"` or `"print"`). Covers all pipelines (incl. CDP-borrowed) and intercepted `window.print()` PDFs. |
 | `browser.headless` | `bool` — whether the browser runs in headless mode. |
 | `browser.viewport` | `dict` or `None` — current viewport size configuration. |
 | `browser.channel` | `str` or `None` — browser distribution channel. |
@@ -48,7 +48,7 @@ bridgic has two download pipelines, picked by mode. The download path resolution
 | Method / property | Description |
 |------------------|-------------|
 | `browser.download_manager` | The auto-created `DownloadManager` (None when `downloads_path` is unset, or in CDP-borrowed mode regardless of `downloads_path`). |
-| `browser.download_manager.downloaded_files` | List of `DownloadedFile` (`.url`, `.path`, `.file_name`, `.file_size`). |
+| `browser.download_manager.downloaded_files` | Completed `DownloadedFile`s from this pipeline (`.url`, `.path`, `.file_name`, `.file_size`). |
 
 `browser.wait_for_download(...)` is **not supported in CDP-borrowed mode** — Playwright's per-context `download` event does not fire when the file is routed away from `artifactsDir` by the page-session override.
 
@@ -64,7 +64,7 @@ Chrome's built-in PDF viewer is disabled before launch via `plugins.always_open_
 
 ### Print interception (always-on)
 
-`window.print()` calls from the top frame are intercepted via `context.expose_binding` + `context.add_init_script`. When triggered, `page.pdf()` is called and the result is appended to `browser.downloaded_files` with `file_type="pdf"`:
+`window.print()` calls from the top frame are intercepted via a top-frame-only `context.add_init_script` that signals bridgic through a console message (no binding is exposed to any frame). When triggered, `page.pdf()` is called and the result is recorded in `browser.downloads` / `browser.downloaded_files` with `source="print"` and `file_type="pdf"` (also without `downloads_path`, then the PDF is a temp file):
 
 ```python
 page = await browser.get_current_page()

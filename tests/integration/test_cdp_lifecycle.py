@@ -23,6 +23,7 @@ used to get classified as ``OPERATION_FAILED`` because:
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -102,9 +103,10 @@ def isolated_daemon_env() -> Iterator[dict]:
     try:
         yield {
             "BRIDGIC_SOCKET": str(socket_path),
-            "BRIDGIC_BROWSER_JSON": (
-                f'{{"headless": true, "stealth": false, '
-                f'"user_data_dir": "{user_data}"}}'
+            # json.dumps: a hand-built string breaks on Windows paths
+            # (backslashes are JSON escapes) and the config is then ignored.
+            "BRIDGIC_BROWSER_JSON": json.dumps(
+                {"headless": True, "stealth": False, "user_data_dir": str(user_data)}
             ),
         }
     finally:

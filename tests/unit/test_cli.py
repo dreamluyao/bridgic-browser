@@ -177,6 +177,7 @@ CLI_COMMAND_SAMPLE_ARGS: dict[str, list[str]] = {
     # Capture
     "screenshot": ["screenshot", "out.png"],
     "pdf": ["pdf", "out.pdf"],
+    "downloads": ["downloads"],
     # Network
     "network-start": ["network-start"],
     "network": ["network"],
@@ -620,7 +621,7 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hello"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hello", "submit": False, "is_secret": False},
+            {"ref": "e3", "text": "hello", "submit": False, "is_secret": False, "slowly": False, "clear": True},
             start_if_needed=False,
         )
 
@@ -628,7 +629,7 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hello", "--submit"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hello", "submit": True, "is_secret": False},
+            {"ref": "e3", "text": "hello", "submit": True, "is_secret": False, "slowly": False, "clear": True},
             start_if_needed=False,
         )
 
@@ -636,9 +637,21 @@ class TestCliCommandRouting:
         _, sc = invoke(["fill", "@e3", "hunter2", "--secret"])
         sc.assert_called_once_with(
             "fill",
-            {"ref": "e3", "text": "hunter2", "submit": False, "is_secret": True},
+            {"ref": "e3", "text": "hunter2", "submit": False, "is_secret": True, "slowly": False, "clear": True},
             start_if_needed=False,
         )
+
+    def test_fill_slowly_no_clear(self):
+        _, sc = invoke(["fill", "@e3", "01/15/2026", "--slowly", "--no-clear"])
+        sc.assert_called_once_with(
+            "fill",
+            {"ref": "e3", "text": "01/15/2026", "submit": False, "is_secret": False, "slowly": True, "clear": False},
+            start_if_needed=False,
+        )
+
+    def test_network_bodies(self):
+        _, sc = invoke(["network", "--bodies"])
+        sc.assert_called_once_with("network", {"include_static": False, "clear": True, "include_bodies": True}, start_if_needed=False)
 
     def test_select(self):
         _, sc = invoke(["select", "@e7", "Option A"])
@@ -902,11 +915,11 @@ class TestCliCommandRouting:
 
     def test_network_defaults(self):
         _, sc = invoke(["network"])
-        sc.assert_called_once_with("network", {"include_static": False, "clear": True}, start_if_needed=False)
+        sc.assert_called_once_with("network", {"include_static": False, "clear": True, "include_bodies": False}, start_if_needed=False)
 
     def test_network_with_static(self):
         _, sc = invoke(["network", "--static"])
-        sc.assert_called_once_with("network", {"include_static": True, "clear": True}, start_if_needed=False)
+        sc.assert_called_once_with("network", {"include_static": True, "clear": True, "include_bodies": False}, start_if_needed=False)
 
     def test_wait_network_defaults(self):
         _, sc = invoke(["wait-network"])
@@ -1773,7 +1786,7 @@ class TestDaemonHandlers:
         browser.input_text_by_ref = AsyncMock(return_value="Input text 'hello'")
         result = await _handle_fill(browser, {"ref": "e3", "text": "hello"})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hello", submit=False, is_secret=False
+            "e3", "hello", submit=False, is_secret=False, slowly=False, clear=True
         )
         assert "hello" in result
 
@@ -1782,7 +1795,7 @@ class TestDaemonHandlers:
         browser.input_text_by_ref = AsyncMock(return_value="Input text 'hello'")
         await _handle_fill(browser, {"ref": "e3", "text": "hello", "submit": True})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hello", submit=True, is_secret=False
+            "e3", "hello", submit=True, is_secret=False, slowly=False, clear=True
         )
 
     async def test_handle_fill_forwards_is_secret(self):
@@ -1792,7 +1805,15 @@ class TestDaemonHandlers:
         )
         await _handle_fill(browser, {"ref": "e3", "text": "hunter2", "is_secret": True})
         browser.input_text_by_ref.assert_awaited_once_with(
-            "e3", "hunter2", submit=False, is_secret=True
+            "e3", "hunter2", submit=False, is_secret=True, slowly=False, clear=True
+        )
+
+    async def test_handle_fill_forwards_slowly_and_no_clear(self):
+        browser = make_browser()
+        browser.input_text_by_ref = AsyncMock(return_value="ok")
+        await _handle_fill(browser, {"ref": "e3", "text": "01/15/2026", "slowly": True, "clear": False})
+        browser.input_text_by_ref.assert_awaited_once_with(
+            "e3", "01/15/2026", submit=False, is_secret=False, slowly=True, clear=False
         )
 
     async def test_handle_screenshot_passes_full_page(self):
@@ -2000,7 +2021,15 @@ class TestDaemonHandlers:
         browser = make_browser()
         browser.get_network_requests = AsyncMock(return_value="GET /api")
         await _handle_network(browser, {"include_static": True, "clear": False})
-        browser.get_network_requests.assert_awaited_once_with(include_static=True, clear=False)
+        browser.get_network_requests.assert_awaited_once_with(
+            include_static=True, clear=False, include_bodies=False)
+
+    async def test_handle_network_bodies(self):
+        browser = make_browser()
+        browser.get_network_requests = AsyncMock(return_value="[]")
+        await _handle_network(browser, {"include_bodies": True})
+        browser.get_network_requests.assert_awaited_once_with(
+            include_static=False, clear=True, include_bodies=True)
 
     async def test_handle_dialog_setup(self):
         browser = make_browser()
@@ -2985,7 +3014,9 @@ class TestDispatchCdpReconnect:
 
         assert resp["success"] is False
         assert resp["error_code"] == "BROWSER_CLOSED"
-        assert browser.navigate_to.await_count == 2
+        # Known-disconnected browser: the dispatcher routes straight to the
+        # closed-browser path without running a handler that can only fail.
+        assert browser.navigate_to.await_count == 0
 
     async def test_cdp_browser_closed_reconnect_fails(self):
         browser = self._make_cdp_browser()
@@ -2998,7 +3029,7 @@ class TestDispatchCdpReconnect:
 
         assert resp["success"] is False
         assert resp["error_code"] == "BROWSER_CLOSED"
-        browser.navigate_to.assert_awaited_once()
+        browser.navigate_to.assert_not_awaited()  # known-disconnected: handler skipped
 
     async def test_cdp_close_command_no_reconnect(self):
         browser = self._make_cdp_browser()
@@ -3026,6 +3057,28 @@ class TestDispatchCdpReconnect:
             resp = await _dispatch(browser, "open", {"url": "x"})
         mock_reconnect.assert_not_called()
         assert resp["error_code"] == "BROWSER_CLOSED"
+        browser.navigate_to.assert_not_awaited()  # known-disconnected: handler skipped
+
+    async def test_cdp_dead_browser_after_page_heal_still_reconnects(self):
+        """Chrome's death fires page `close` before Playwright reports the
+        disconnect, so the page self-heal can leave `_page = None`. The handler
+        would then answer NO_ACTIVE_PAGE and never reach the reconnect branch.
+        The dispatcher must route a known-disconnected browser to reconnect."""
+        browser = self._make_cdp_browser()
+        browser._page = None  # healed away by the page-close listener
+        browser._browser.is_connected.return_value = False
+
+        async def _reconnect(b):
+            b._browser.is_connected.return_value = True  # fresh connection
+            b._page = MagicMock()
+            return True
+
+        browser.navigate_to = AsyncMock(return_value="Navigated")
+        with patch("bridgic.browser.cli._daemon._cdp_reconnect", new=AsyncMock(side_effect=_reconnect)):
+            resp = await _dispatch(browser, "open", {"url": "x"})
+
+        assert resp["success"] is True
+        assert resp["result"] == "Navigated"
         browser.navigate_to.assert_awaited_once()
 
     async def test_cdp_non_browser_closed_error_no_reconnect(self):
@@ -3380,3 +3433,63 @@ class TestDaemonShutdownRejectionResponseShape:
         assert resp["error_code"] == "DAEMON_SHUTTING_DOWN"
         assert resp["meta"]["retryable"] is True
         assert "shutting down" in resp["result"].lower()
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Stuck page (JS main thread in an endless loop): PAGE_UNRESPONSIVE
+# ─────────────────────────────────────────────────────────────────────────────
+
+class TestDispatchUnresponsivePage:
+    def _browser(self, responsive: bool):
+        b = make_browser()
+        b._unresponsive_page = None
+        b._is_page_responsive = AsyncMock(return_value=responsive)
+        return b
+
+    async def test_page_command_timeout_on_stuck_page_reports_unresponsive(self):
+        b = self._browser(responsive=False)
+        b.get_current_page_info = AsyncMock(
+            side_effect=OperationError("Failed: Page.screenshot: Timeout 30000ms exceeded.", code="OPERATION_FAILED"))
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "PAGE_UNRESPONSIVE"
+        assert "close-tab" in resp["result"]
+        assert b._unresponsive_page is b._page
+
+    async def test_timeout_on_responsive_page_keeps_original_error(self):
+        b = self._browser(responsive=True)
+        b.get_current_page_info = AsyncMock(
+            side_effect=OperationError("Locator.click: Timeout 10000ms exceeded.", code="OPERATION_FAILED"))
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "OPERATION_FAILED"
+        assert b._unresponsive_page is None
+
+    async def test_flagged_stuck_page_fails_fast_without_running_handler(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["error_code"] == "PAGE_UNRESPONSIVE"
+        b.get_current_page_info.assert_not_awaited()
+
+    async def test_flag_cleared_when_page_recovers(self):
+        b = self._browser(responsive=True)
+        b._unresponsive_page = b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["success"] is True
+        assert b._unresponsive_page is None
+
+    async def test_tab_management_never_blocked(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = b._page
+        b.get_tabs = AsyncMock(return_value="tabs")
+        resp = await _dispatch(b, "tabs", {})
+        assert resp["success"] is True
+        b._is_page_responsive.assert_not_awaited()
+
+    async def test_flag_ignored_after_switching_to_another_page(self):
+        b = self._browser(responsive=False)
+        b._unresponsive_page = MagicMock(name="old_stuck_page")  # not b._page
+        b.get_current_page_info = AsyncMock(return_value="info")
+        resp = await _dispatch(b, "info", {})
+        assert resp["success"] is True

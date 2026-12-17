@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import signal
 import sys
@@ -13,7 +14,7 @@ import time
 from contextlib import suppress
 from urllib.parse import urlparse
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Set, Union
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional, Sequence, Set, Tuple, Union
 
 if TYPE_CHECKING:
     try:
@@ -42,6 +43,8 @@ from ._launch import (
     _RETRIABLE_LAUNCH_TOKENS as _RETRIABLE_LAUNCH_TOKENS,
     _detect_system_chrome as _detect_system_chrome,
     _is_retriable_launch_exc as _is_retriable_launch_exc,
+    _is_sandbox_launch_failure as _is_sandbox_launch_failure,
+    _linux_sandbox_unusable as _linux_sandbox_unusable,
     _retriable_launch as _retriable_launch,
     _write_launch_debug_log as _write_launch_debug_log,
 )
@@ -87,6 +90,7 @@ usage site has moved to :mod:`._locator_utils`."""
 from pydantic import BaseModel
 
 from ._snapshot import (
+    FRAME_ELEMENT_SELECTOR,
     EnhancedSnapshot,
     SnapshotGenerator,
     SnapshotOptions,
@@ -115,6 +119,44 @@ from ..errors import (
 logger = logging.getLogger(__name__)
 
 _DEFAULT_SNAPSHOT_LIMIT = 10000
+
+
+# Network capture: response bodies are kept only for document / XHR / fetch
+# responses with a text-like content type, truncated to this many characters
+# (API responses are where values like transaction IDs come back).
+_NETWORK_BODY_MAX_CHARS = int(os.environ.get("BRIDGIC_NETWORK_BODY_MAX_CHARS", "20000"))
+_NETWORK_BODY_TYPES = frozenset({"document", "xhr", "fetch"})
+_TEXT_CONTENT_MARKERS = ("json", "text/", "xml", "javascript", "x-www-form-urlencoded")
+
+
+def _is_text_content_type(content_type: str) -> bool:
+    ct = (content_type or "").lower()
+    return any(marker in ct for marker in _TEXT_CONTENT_MARKERS)
+
+
+async def _capture_response_body(response: Any, rec: Dict[str, Any]) -> None:
+    """Attach a size-capped text body to a network-capture record."""
+    try:
+        body = await asyncio.wait_for(response.text(), timeout=10.0)
+    except Exception as e:
+        rec["response_body_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        return
+    rec["response_body_truncated"] = len(body) > _NETWORK_BODY_MAX_CHARS
+    rec["response_body"] = body[:_NETWORK_BODY_MAX_CHARS]
+
+
+async def _detach_cdp_session(session: Any, timeout: float = 2.0) -> None:
+    """Best-effort, bounded CDPSession.detach().
+
+    On a page whose JavaScript is stuck (e.g. an endless loop), detach can
+    block forever - that alone turned a 5s-bounded `info` into a 90s client
+    timeout. Errors and timeouts are swallowed: every caller only detaches
+    to release the session.
+    """
+    try:
+        await asyncio.wait_for(session.detach(), timeout=timeout)
+    except Exception:
+        pass
 
 
 _DEFAULT_VIDEO_WIDTH = 1280
@@ -486,7 +528,11 @@ class Browser:
         for k, v in _cfg.items():
             kwargs.setdefault(k, v)
 
-        # Headed mode: auto-set chromium_sandbox=True to prevent --no-sandbox warning
+        # Headed mode: auto-set chromium_sandbox=True to prevent --no-sandbox warning.
+        # Only a default: on Linux hosts where the sandbox can't start (root,
+        # Ubuntu 23.10+ AppArmor userns restriction) _get_launch_options turns
+        # it back off, unless the caller set chromium_sandbox explicitly.
+        self._sandbox_explicit = "chromium_sandbox" in kwargs
         if headless is False:
             kwargs.setdefault('chromium_sandbox', True)
 
@@ -567,6 +613,19 @@ class Browser:
         # double-swap the video/download handlers. `_close_page` adds the page
         # here for the duration of `await page.close()` so the listener defers.
         self._explicitly_closing: Set[Page] = set()
+        # Downloads not tracked by DownloadManager: CDP-borrowed downloads
+        # (renamer hook) and PDFs from intercepted window.print(). Merged
+        # with the manager's list by the `downloads` property.
+        self._extra_downloads: List[DownloadedFile] = []
+        self._cdp_download_records: Dict[str, DownloadedFile] = {}
+        # Owned page -> monotonic time of its most recent Playwright
+        # `download` event. When a `target=_blank` popup turns straight into a
+        # download, Playwright fires that event on the *opener* (the popup is
+        # not initialised yet) just before reporting the popup itself. Used by
+        # `_maybe_adopt_page` to recognise download-only popups.
+        self._last_download_at: Dict[Page, float] = {}
+        # Strong refs to fire-and-forget tasks (asyncio only keeps weak ones).
+        self._background_tasks: Set["asyncio.Task[Any]"] = set()
         # Constructor opt-in for popup follow behaviour. When True, a popup
         # whose `opener() is self._page` becomes the new `self._page`. Set to
         # False to keep `self._page` fixed (popups still join `_owned_pages`).
@@ -680,6 +739,10 @@ class Browser:
         self._network_requests: Dict[str, List[Dict[str, Any]]] = {}
         self._console_handlers: Dict[str, Any] = {}
         self._network_handlers: Dict[str, Any] = {}
+        # page_key -> [(event, handler)] for the response / requestfailed
+        # listeners that accompany each request listener.
+        self._network_extra_handlers: Dict[str, List[Tuple[str, Any]]] = {}
+        self._network_record_maps: Dict[str, Dict[Any, Dict[str, Any]]] = {}
         self._dialog_handlers: Dict[str, Any] = {}
         # Context-scoped state (keyed by _get_context_key)
         self._tracing_state: Dict[str, bool] = {}
@@ -746,11 +809,57 @@ class Browser:
         return self._download_manager
 
     @property
-    def downloaded_files(self) -> List[DownloadedFile]:
-        """Get list of all downloaded files in this session."""
+    def downloads(self) -> List[DownloadedFile]:
+        """Every download this session, oldest first, each with a ``status``.
+
+        ``status`` is ``"downloading"``, ``"completed"``, ``"failed"`` (see
+        ``error``) or ``"canceled"``. Covers all download pipelines (Playwright
+        downloads, CDP-borrowed downloads) and PDFs saved by an intercepted
+        ``window.print()`` (``source="print"``).
+        """
+        records: List[DownloadedFile] = list(self._extra_downloads)
         if self._download_manager:
-            return self._download_manager.downloaded_files
-        return []
+            records.extend(self._download_manager.downloads)
+        return sorted(records, key=lambda d: d.started_at)
+
+    @property
+    def downloaded_files(self) -> List[DownloadedFile]:
+        """Completed downloads this session (see :attr:`downloads` for all statuses)."""
+        return [d for d in self.downloads if d.status == "completed"]
+
+    def _on_cdp_download_event(self, kind: str, guid: str, **info: Any) -> None:
+        """Keep :attr:`downloads` current in CDP-borrowed mode (renamer hook)."""
+        rec = self._cdp_download_records.get(guid)
+        if kind == "begin":
+            name = info.get("file_name") or "download"
+            rec = DownloadedFile(
+                url=info.get("url") or "",
+                path=info.get("path") or "",
+                file_name=name,
+                file_size=0,
+                file_type=DownloadManager._get_file_type(name),
+                suggested_filename=info.get("suggested_filename"),
+                status="downloading",
+            )
+            self._cdp_download_records[guid] = rec
+            self._extra_downloads.append(rec)
+        elif rec is None:
+            return
+        elif kind == "progress":
+            if isinstance(info.get("received"), (int, float)):
+                rec.file_size = int(info["received"])
+        elif kind == "completed":
+            rec.status = "completed"
+            if info.get("path"):
+                rec.path = info["path"]
+                rec.file_name = os.path.basename(info["path"])
+            if isinstance(info.get("size"), int):
+                rec.file_size = info["size"]
+            self._cdp_download_records.pop(guid, None)
+        elif kind == "canceled":
+            rec.status = "canceled"
+            rec.error = "canceled or interrupted (e.g. a network error) before it finished"
+            self._cdp_download_records.pop(guid, None)
 
     @property
     def headless(self) -> bool:
@@ -888,7 +997,22 @@ class Browser:
         # Anti-detection still works via ignore_default_args
         # (removes --enable-automation) and the JS init script (patches
         # navigator.webdriver, plugins, chrome object, etc.).
-        _is_system_chrome = bool(self._channel or self._executable_path)
+        #
+        # Opt-in: StealthConfig.apply_to_custom_binary=True launches the
+        # user-selected binary exactly like the bundled Chromium (full stealth
+        # flags, and headless via the full binary + --headless=new), so a
+        # patched Chrome can replace the bundled one without changing the
+        # launch fingerprint. `_is_system_chrome` is then False for every
+        # decision below; `_custom_binary` still blocks the headed
+        # auto-switch, which would otherwise replace the user's binary.
+        _custom_binary = bool(self._channel or self._executable_path)
+        _stealth_on_custom_binary = (
+            _custom_binary
+            and self._stealth_config is not None
+            and self._stealth_config.enabled
+            and self._stealth_config.apply_to_custom_binary
+        )
+        _is_system_chrome = _custom_binary and not _stealth_on_custom_binary
 
         # In headed mode, auto-switch to system Chrome when available.
         # Reasons:
@@ -903,7 +1027,7 @@ class Browser:
         # executable_path and the system Chrome binary is present.
         _auto_system_chrome = (
             not self._headless
-            and not _is_system_chrome
+            and not _custom_binary
             and _detect_system_chrome()
         )
         if _auto_system_chrome:
@@ -929,11 +1053,13 @@ class Browser:
                 headless_intent=self._headless,
                 locale=self._locale,
             )
-            if _auto_system_chrome:
+            if _auto_system_chrome or (_stealth_on_custom_binary and not self._headless):
                 # System Chrome shows a "unsupported command-line flag" warning
                 # banner for --disable-blink-features.  --test-type= (empty value)
                 # tells Chrome to suppress all bad-flag warnings without adding
-                # any web-detectable side effects.
+                # any web-detectable side effects. A headed custom binary with
+                # apply_to_custom_binary gets the same treatment as the
+                # auto-switched system Chrome.
                 stealth_args.append("--test-type=")
             args_list.extend(stealth_args)
 
@@ -1010,7 +1136,41 @@ class Browser:
             if key in self._extra_kwargs:
                 options[key] = self._extra_kwargs[key]
 
+        if options.get("chromium_sandbox") and not getattr(self, "_sandbox_explicit", False):
+            reason = _linux_sandbox_unusable(
+                uses_system_chrome=bool(options.get("channel") or options.get("executable_path"))
+            )
+            if reason:
+                options["chromium_sandbox"] = False
+                logger.info(
+                    "Chromium sandbox disabled: %s. Pass chromium_sandbox=True to force it.",
+                    reason,
+                )
+
         return options
+
+    async def _launch_with_sandbox_fallback(self, launcher: Any, options: Dict[str, Any], *, mode: str) -> Any:
+        """Launch; if Chromium's sandbox can't start, retry once without it.
+
+        Backstop for hosts `_linux_sandbox_unusable` can't predict (e.g. a
+        system Chrome without a working AppArmor profile). Never overrides an
+        explicit `chromium_sandbox=True`.
+        """
+        try:
+            return await _retriable_launch(lambda: launcher(**options), mode=mode)
+        except Exception as exc:
+            if (
+                options.get("chromium_sandbox")
+                and not getattr(self, "_sandbox_explicit", False)
+                and _is_sandbox_launch_failure(exc)
+            ):
+                logger.warning(
+                    "[%s] Chromium sandbox failed to start; retrying with "
+                    "chromium_sandbox=False (set it explicitly to silence this)", mode,
+                )
+                retry_options = {**options, "chromium_sandbox": False}
+                return await _retriable_launch(lambda: launcher(**retry_options), mode=mode)
+            raise
 
     def _get_context_options(self) -> Dict[str, Any]:
         """Get options for browser.new_context() method.
@@ -1169,44 +1329,78 @@ class Browser:
 
         Gated to window.top so cross-origin challenge iframes (Cloudflare Turnstile
         etc.) keep their native window.print and their global namespace is unchanged.
+
+        The override signals Python through a console.debug token picked up by
+        the context's `console` event - deliberately NOT `expose_binding`.
+        Playwright installs an exposed binding into EVERY frame, including
+        Cloudflare's cross-origin challenge iframe, and Cloudflare detects it:
+        with the binding, the scrapingcourse.com managed challenge never
+        cleared in headed mode (0.1.0-0.1.1 regression vs 0.0.5); with only
+        this top-frame override it clears in ~7s. A console listener injects
+        nothing into any frame.
         """
-        await context.expose_binding("__bridgicPrint__", self._handle_print_trigger)
+        token = f"__bridgic_print__:{secrets.token_hex(8)}"
+        self._print_token = token
+
+        def _on_console(msg: Any) -> None:
+            try:
+                if msg.type != "debug" or msg.text != token:
+                    return
+                page = msg.page
+            except Exception:
+                return
+            if page is None:
+                return
+            task = asyncio.create_task(self._save_print_pdf(page))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+        context.on("console", _on_console)
         await context.add_init_script(
-            "if (window === window.top) { window.print = () => window.__bridgicPrint__(); }"
+            "if (window === window.top) { const __t = " + json.dumps(token) + ";"
+            " window.print = function print() { console.debug(__t); }; }"
         )
         logger.debug("[_setup_print_intercept] window.print() intercepted")
 
-    async def _handle_print_trigger(self, source: Dict[str, Any], *args: Any) -> None:
-        """Called from JS when window.print() fires; saves the page as a PDF."""
-        page = source.get("page")
-        if page is None:
-            logger.warning("[print_intercept] no page in binding source, skipping")
-            return
+    async def _save_print_pdf(self, page: "Page") -> None:
+        """Called when the top frame's window.print() fires; saves the page as a PDF."""
 
         filename = f"print-{time.strftime('%Y%m%d-%H%M%S')}.pdf"
-        if self._downloads_path:
-            self._downloads_path.mkdir(parents=True, exist_ok=True)
-            save_path = self._downloads_path / filename
+        target_dir = self._downloads_path or (
+            getattr(self, "_current_cdp_download_path", None) if self._is_cdp_borrowed else None
+        )
+        if target_dir:
+            target_dir = Path(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            save_path = target_dir / filename
         else:
             fd, tmp = tempfile.mkstemp(suffix=".pdf", prefix="bridgic-print-")
             os.close(fd)
             save_path = Path(tmp)
 
+        record = DownloadedFile(
+            url=page.url,
+            path=str(save_path),
+            file_name=save_path.name,
+            file_size=0,
+            file_type="pdf",
+            mime_type="application/pdf",
+            suggested_filename=filename,
+            status="downloading",
+            source="print",
+        )
+        self._extra_downloads.append(record)
         try:
             await page.pdf(path=str(save_path))
-            file_size = save_path.stat().st_size
-            logger.info(f"[print_intercept] saved print as PDF: {save_path} ({file_size} bytes)")
+            record.file_size = save_path.stat().st_size
+            record.status = "completed"
+            logger.info(f"[print_intercept] saved print as PDF: {save_path} ({record.file_size} bytes)")
             if self._download_manager is not None:
-                self._download_manager._downloaded_files.append(DownloadedFile(
-                    url=page.url,
-                    path=str(save_path),
-                    file_name=filename,
-                    file_size=file_size,
-                    file_type="pdf",
-                    mime_type="application/pdf",
-                    suggested_filename=filename,
-                ))
+                # Back-compat: callers reading the manager's own list directly.
+                self._download_manager._downloaded_files.append(record)
         except Exception as exc:
+            record.status = "failed"
+            record.error = f"page.pdf() failed: {str(exc)[:200]}"
             logger.warning(f"[print_intercept] page.pdf() failed: {exc}")
 
     async def _set_cdp_download_behavior(
@@ -1303,7 +1497,7 @@ class Browser:
         finally:
             if owns_session:
                 with suppress(Exception):
-                    await session.detach()
+                    await _detach_cdp_session(session)
         return ok
 
     def _effective_cdp_downloads_path(
@@ -1496,44 +1690,34 @@ class Browser:
             asyncio.create_task(_patch(w))
         page.on("worker", lambda w: asyncio.create_task(_patch(w)))
 
-    def _arm_r6_webdriver_delete(self, page: "Page") -> None:
-        """R6: in headed mode, delete `Navigator.prototype.webdriver` from the
-        *main frame* so `'webdriver' in navigator` returns false.
-
-        The headless main init script already does this (see _stealth.py
-        webdriver section). Headed mode skips that script to keep cross-origin
-        Cloudflare iframes pristine.
-
-        We deliberately avoid `context.add_init_script` here because that runs
-        in every frame — including cross-origin Cloudflare Turnstile iframes.
-        Instead we `page.evaluate` on the main frame only (per-frame JS
-        execution context), and re-apply on every main-frame navigation since
-        each navigation creates a fresh JS context.
+    def _arm_service_worker_stealth(self, context: Any) -> None:
+        """R3 for service workers: they are context-level, so `page.on('worker')`
+        never sees them, and the construct-time wrapper can't reach them
+        (browsers reject blob: service worker scripts). Inject the worker stealth
+        body after start - not first-line, same caveat as `_arm_worker_stealth`.
+        Headless-only for the same iframe reason. Chromium-only Playwright API.
         """
-        if not self.stealth_enabled or page is None or self._headless:
+        if not self.stealth_enabled or context is None or not self._headless:
             return
-        snippet = (
-            "(function () {"
-            " try {"
-            "  var d = Object.getOwnPropertyDescriptor(Navigator.prototype, 'webdriver');"
-            "  if (d && d.configurable) { delete Navigator.prototype.webdriver; }"
-            " } catch (_) {}"
-            "})();"
+        worker_script = (
+            self._stealth_builder.get_worker_init_script(locale=self._locale)
+            if self._stealth_builder else None
         )
+        if not worker_script:
+            return
 
-        async def _apply() -> None:
+        async def _patch(worker: "Worker") -> None:
             try:
-                await page.evaluate(snippet)
+                await worker.evaluate(worker_script)
             except Exception:
-                logger.debug("R6 evaluate failed", exc_info=True)
+                logger.debug("service worker stealth inject failed", exc_info=True)
 
-        asyncio.create_task(_apply())
-
-        def _on_nav(frame) -> None:
-            if frame == page.main_frame:
-                asyncio.create_task(_apply())
-
-        page.on("framenavigated", _on_nav)
+        try:
+            for w in context.service_workers:
+                asyncio.create_task(_patch(w))
+            context.on("serviceworker", lambda w: asyncio.create_task(_patch(w)))
+        except Exception:
+            logger.debug("service worker stealth hook unavailable", exc_info=True)
 
     def _arm_secret_ref_invalidation(self, page: "Page") -> None:
         """Clear `_secret_marked_refs` on every main-frame navigation.
@@ -1582,8 +1766,8 @@ class Browser:
         try:
             sess = await self._context.new_cdp_session(page)
             ver = await sess.send("Browser.getVersion")
-            product = ver.get("product", "Chrome/143.0.0.0")
-            chrome_ver = product.split("/")[-1] if "/" in product else "143.0.0.0"
+            product = ver.get("product", "Chrome/156.0.0.0")
+            chrome_ver = product.split("/")[-1] if "/" in product else "156.0.0.0"
             ua = clean_headless_ua(ver.get("userAgent") or get_fallback_real_chrome_ua())
             # Emulation.setUserAgentOverride is the modern entry point — Network's
             # variant accepts the same params but silently drops userAgentMetadata
@@ -1649,7 +1833,7 @@ class Browser:
                 self._browser = await self._playwright.chromium.connect_over_cdp(self._cdp_resolved)
 
                 # Playwright invariant for connect_over_cdp() (verified
-                # against playwright-core 1.57):
+                # against playwright-core 1.57, 1.61, 1.64 and 1.65):
                 #   chromium.ts _connectOverCDPImpl always passes
                 #   persistent={noDefaultViewport: true}, so
                 #   crBrowser.ts:_connect skips the early `if (!options.persistent)`
@@ -1761,7 +1945,8 @@ class Browser:
                             self._current_cdp_download_path = take_over_path
                             try:
                                 self._cdp_download_renamer = CdpDownloadRenamer(
-                                    default_dir=take_over_path
+                                    default_dir=take_over_path,
+                                    on_event=self._on_cdp_download_event,
                                 )
                                 await self._cdp_download_renamer.attach(
                                     self._cdp_download_session
@@ -1776,7 +1961,7 @@ class Browser:
                         else:
                             # Override failed — release the session.
                             with suppress(Exception):
-                                await self._cdp_download_session.detach()
+                                await _detach_cdp_session(self._cdp_download_session)
                             self._cdp_download_session = None
 
                 # Download manager attachment strategy (CDP):
@@ -1807,10 +1992,9 @@ class Browser:
                 self._ensure_pdf_download_preference(Path(persistent_options["user_data_dir"]))
                 logger.debug(f"Persistent context options: {persistent_options}")
                 _write_launch_debug_log(persistent_options, mode="persistent_context")
-                self._context = await _retriable_launch(
-                    lambda: self._playwright.chromium.launch_persistent_context(
-                        **persistent_options
-                    ),
+                self._context = await self._launch_with_sandbox_fallback(
+                    self._playwright.chromium.launch_persistent_context,
+                    persistent_options,
                     mode="persistent_context",
                 )
                 self._browser = self._context.browser
@@ -1820,8 +2004,9 @@ class Browser:
                 launch_options = self._get_launch_options()
                 logger.debug(f"Launch options: {launch_options}")
                 _write_launch_debug_log(launch_options, mode="launch")
-                self._browser = await _retriable_launch(
-                    lambda: self._playwright.chromium.launch(**launch_options),
+                self._browser = await self._launch_with_sandbox_fallback(
+                    self._playwright.chromium.launch,
+                    launch_options,
                     mode="launch",
                 )
 
@@ -1886,13 +2071,7 @@ class Browser:
                     "page",
                     lambda p: self._arm_worker_stealth(p),
                 )
-
-            # R6 — headed-only — delete `Navigator.prototype.webdriver` from the
-            # main frame on every navigation. Per-frame execution context, so
-            # cross-origin iframes are not affected.
-            if self.stealth_enabled and not self._headless:
-                self._arm_r6_webdriver_delete(self._page)
-                self._context.on("page", lambda p: self._arm_r6_webdriver_delete(p))
+                self._arm_service_worker_stealth(self._context)
 
             # Anti devtools-detector: skip all debugger-statement pauses.
             # Playwright enables the Debugger domain internally; debugger
@@ -1953,6 +2132,33 @@ class Browser:
     _VIDEO_FINALIZE_TIMEOUT = _timeouts.VIDEO_FINALIZE_S
 
     @staticmethod
+    def _find_playwright_driver_proc(pw: Any) -> Any:
+        """Return the Playwright Node driver subprocess, or ``None``.
+
+        The handle lives in private Playwright internals whose layout changed
+        in 1.65, so both known paths are tried:
+
+        - Playwright <= 1.64: ``pw._impl_obj._connection._transport._proc``
+          (``pw`` is the public wrapper; the connection hangs off its impl).
+        - Playwright >= 1.65: the transport is owned by the
+          ``PlaywrightContextManager`` that ``async_playwright()`` returns.
+          ``start()`` rebinds ``pw.stop`` to that manager's bound
+          ``__aexit__``, so ``pw.stop.__self__._client._transport._proc``.
+        """
+        paths = (
+            lambda: pw._impl_obj._connection._transport._proc,
+            lambda: pw.stop.__self__._client._transport._proc,
+        )
+        for path in paths:
+            try:
+                proc = path()
+            except AttributeError:
+                continue
+            if proc is not None:
+                return proc
+        return None
+
+    @staticmethod
     async def _force_kill_playwright_driver(pw: Any) -> None:
         """Force-kill the Playwright Node driver process (and its process group when safe).
 
@@ -1973,10 +2179,11 @@ class Browser:
         fall back to proc.kill() directly.
 
         Accesses internal Playwright transport — best-effort: silently ignored
-        if internals have changed.
+        if internals have changed. See ``_find_playwright_driver_proc`` for the
+        per-version attribute paths.
         """
         try:
-            proc = pw._connection._transport._proc  # type: ignore[union-attr]
+            proc = Browser._find_playwright_driver_proc(pw)
             if proc and proc.returncode is None:
                 killed_via_group = False
                 if sys.platform != "win32":
@@ -2055,13 +2262,11 @@ class Browser:
                     errors.append(f"console.remove_listener: {e}")
         self._console_messages.pop(page_key, None)
 
-        if page_key in self._network_handlers:
-            handler = self._network_handlers.pop(page_key)
-            try:
-                page.remove_listener("request", handler)
-            except Exception as e:
-                if errors is not None:
-                    errors.append(f"network.remove_listener: {e}")
+        try:
+            self._remove_network_listeners(page, page_key, strict=True)
+        except Exception as e:
+            if errors is not None:
+                errors.append(f"network.remove_listener: {e}")
         self._network_requests.pop(page_key, None)
 
         if page_key in self._dialog_handlers:
@@ -2386,7 +2591,7 @@ class Browser:
             # make sure we still release it here.
             if self._cdp_download_session is not None:
                 with suppress(Exception):
-                    await self._cdp_download_session.detach()
+                    await _detach_cdp_session(self._cdp_download_session)
                 self._cdp_download_session = None
 
         # Close every page in parallel before tearing down the context.
@@ -2452,6 +2657,9 @@ class Browser:
         # listener); keep the simpler clear() + post-fire-no-op pattern.
         self._owned_pages.clear()
         self._focus_stack.clear()
+        self._last_download_at.clear()
+        for task in list(self._background_tasks):
+            task.cancel()
 
         # Close context.
         # - Launch / persistent: close context (auto-closes browser).
@@ -2632,6 +2840,8 @@ class Browser:
         self._network_requests.clear()
         self._console_handlers.clear()
         self._network_handlers.clear()
+        self._network_extra_handlers.clear()
+        self._network_record_maps.clear()
         self._dialog_handlers.clear()
         self._tracing_state.clear()
         self._video_state.clear()
@@ -2851,7 +3061,7 @@ class Browser:
         finally:
             if session:
                 try:
-                    await session.detach()
+                    await _detach_cdp_session(session)
                 except Exception:
                     pass
         # Wait for page to reach domcontentloaded; ignore timeout (navigation may
@@ -2897,10 +3107,61 @@ class Browser:
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
-        return await page.title()
+        # Same hang outside CDP-borrowed mode for a tab that never got a
+        # document (e.g. a popup that turned straight into a download and was
+        # left open): bound it and fall back to the URL.
+        try:
+            return await asyncio.wait_for(page.title(), timeout=_timeouts.PAGE_TITLE_S)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "[_get_page_title] title() timed out after %.1fs (tab has no "
+                "document context?); using URL instead", _timeouts.PAGE_TITLE_S,
+            )
+            return page.url
+
+    async def _is_page_responsive(self, page: Optional[Page] = None, timeout: float = 2.0) -> bool:
+        """False only if *page*'s main thread did not answer a trivial eval in time.
+
+        A page whose JavaScript is stuck (e.g. an endless loop in a date
+        picker's input handler) blocks every renderer-side call: snapshot,
+        screenshot, fill, reload all wait out their 30s timeouts. Asks the
+        page `1` over a fresh CDP session (no Playwright context tracking).
+        Any error other than a timeout returns True - only a confirmed
+        silence counts as unresponsive.
+        """
+        page = page or self._page
+        if page is None or self._context is None:
+            return True
+        try:
+            if page.is_closed():
+                return True
+        except Exception:
+            return True
+        session = None
+        try:
+            session = await asyncio.wait_for(self._context.new_cdp_session(page), timeout=timeout)
+            await asyncio.wait_for(
+                session.send("Runtime.evaluate", {"expression": "1", "returnByValue": True}),
+                timeout=timeout,
+            )
+            return True
+        except asyncio.TimeoutError:
+            return False
+        except Exception:
+            return True
+        finally:
+            if session is not None:
+                # Don't make the caller wait: on a stuck page the detach
+                # itself can take the full bounded timeout.
+                try:
+                    task = asyncio.create_task(_detach_cdp_session(session))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+                except Exception:
+                    pass
 
     async def get_page_desc(self, page: Optional[Page] = None) -> Optional[PageDesc]:
         if not page:
@@ -2950,10 +3211,18 @@ class Browser:
         self._focus_stack.append(page)
         try:
             page.on("close", self._on_owned_page_close)
+            page.on("download", self._on_owned_page_download)
         except Exception:
             # Best-effort: if listener registration fails (page already gone,
             # mock with no `on`), we still leave it tracked — _select_fallback
             # will gracefully skip closed pages via is_closed() checks.
+            pass
+
+    def _on_owned_page_download(self, download: Any) -> None:
+        """`download` listener: remember when each owned page last downloaded."""
+        try:
+            self._last_download_at[download.page] = time.monotonic()
+        except Exception:
             pass
 
     def _on_owned_page_close(self, page: Page) -> None:
@@ -2972,6 +3241,7 @@ class Browser:
         TargetClosedError. We schedule an async heal to install a fallback.
         """
         self._owned_pages.discard(page)
+        self._last_download_at.pop(page, None)
         try:
             self._focus_stack.remove(page)
         except ValueError:
@@ -3119,10 +3389,71 @@ class Browser:
             return
         self._mark_owned(page)
         if self._auto_follow_popups and opener is self._page:
+            if self._is_documentless_popup(page):
+                # Never make a tab without a document the active page: every
+                # page call on it (title, evaluate, snapshot) would wait for a
+                # JS context that never comes. All other popups are followed.
+                download_only = self._opener_downloaded_recently(opener)
+                logger.info(
+                    "[_maybe_adopt_page] popup has no document%s; not following it",
+                    " (download-only popup)" if download_only else "",
+                )
+                if download_only:
+                    self._schedule_download_popup_close(page)
+                return
             try:
                 await self._switch_self_page_to(page)
             except Exception as e:
                 logger.debug("[_maybe_adopt_page] follow-switch failed: %s", e)
+
+    @staticmethod
+    def _is_documentless_popup(page: Page) -> bool:
+        """True if Playwright reported *page* without it ever committing a document.
+
+        Playwright only reports a popup once its first real navigation commits
+        - or, when that navigation turned into a download, via its error path
+        with a placeholder main frame whose URL is ``""``. Legitimately blank
+        popups (``window.open()``, ``about:blank``, document.write) report
+        ``"about:blank"``, so only the exact empty string is matched.
+        """
+        url = getattr(page, "url", None)
+        return isinstance(url, str) and url == ""
+
+    def _opener_downloaded_recently(self, opener: Page) -> bool:
+        ts = self._last_download_at.get(opener)
+        return ts is not None and (
+            time.monotonic() - ts <= _timeouts.DOWNLOAD_POPUP_MATCH_WINDOW_S
+        )
+
+    def _schedule_download_popup_close(self, page: Page) -> None:
+        """Close a download-only popup after a grace period, if Chrome hasn't.
+
+        Safe for the download: once started it is owned by the browser's
+        download manager, and Playwright attributed the `download` event to
+        the opener, so DownloadManager's save task is keyed to the opener too.
+        """
+        grace = _timeouts.DOWNLOAD_POPUP_CLOSE_GRACE_S
+        if grace < 0:
+            return
+
+        async def _close_later() -> None:
+            await asyncio.sleep(grace)
+            if self._closing:
+                return
+            try:
+                if page.is_closed():
+                    return  # Chrome already closed it (the usual case).
+                await asyncio.wait_for(page.close(), timeout=_timeouts.PAGE_CLOSE_S)
+                logger.info("[_maybe_adopt_page] closed leftover download-only popup")
+            except Exception as e:
+                logger.debug("[_maybe_adopt_page] download popup close failed: %s", e)
+
+        try:
+            task = asyncio.create_task(_close_later())
+        except RuntimeError:
+            return
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _switch_self_page_to(self, new_page: Page) -> None:
         """Move `self._page` to *new_page*, keeping side-effects in sync.
@@ -3395,7 +3726,7 @@ class Browser:
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
 
@@ -3886,7 +4217,7 @@ class Browser:
                     ar_scope = self._page
                     if ref_data.frame_path:
                         for local_nth in ref_data.frame_path:
-                            ar_scope = ar_scope.frame_locator("iframe").nth(local_nth)
+                            ar_scope = ar_scope.frame_locator(FRAME_ELEMENT_SELECTOR).nth(local_nth)
                     ar_locator = ar_scope.locator(f"aria-ref={ref_data.playwright_ref}")
                     ar_count = await ar_locator.count()
                     if ar_count == 1:
@@ -3938,7 +4269,7 @@ class Browser:
                         scope = self._page
                         if ref_data.frame_path:
                             for local_nth in ref_data.frame_path:
-                                scope = scope.frame_locator("iframe").nth(local_nth)
+                                scope = scope.frame_locator(FRAME_ELEMENT_SELECTOR).nth(local_nth)
                         role_name_locator = scope.get_by_role(
                             ref_data.role,
                             name=ref_data.name,
@@ -4827,7 +5158,7 @@ Before you return the element ref, reason about the state and elements for a sen
                 finally:
                     if session:
                         try:
-                            await session.detach()
+                            await _detach_cdp_session(session)
                         except Exception:
                             pass
             else:
@@ -5213,7 +5544,7 @@ Before you return the element ref, reason about the state and elements for a sen
             finally:
                 if session:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
             return False
@@ -6634,7 +6965,7 @@ Before you return the element ref, reason about the state and elements for a sen
                                 finally:
                                     if session:
                                         try:
-                                            await session.detach()
+                                            await _detach_cdp_session(session)
                                         except Exception:
                                             pass
                             else:
@@ -7363,6 +7694,55 @@ Before you return the element ref, reason about the state and elements for a sen
             logger.error(f"[take_screenshot] {error_msg}")
             _raise_operation_error(error_msg)
 
+    async def get_downloads(self) -> str:
+        """List this session's downloads with their status and local path.
+
+        Use after clicking a download link (or after a page calls
+        ``window.print()``) to see whether the file arrived and where it is,
+        instead of searching the file system.
+
+        Returns
+        -------
+        str
+            First line: where downloads are saved. Then one line per download,
+            oldest first::
+
+                status=<downloading|completed|failed|canceled>; name=<file>; size=<bytes>; path=<local path>; url=<source>[; source=print][; error=<why>]
+
+            ``size`` is the bytes received so far while ``downloading``.
+            ``failed`` / ``canceled`` lines carry an ``error`` (e.g. a network
+            error). ``source=print`` marks a PDF saved by an intercepted
+            ``window.print()``.
+        """
+        if self._download_manager is not None:
+            folder = f"Downloads folder: {self._download_manager.downloads_path}"
+        elif self._is_cdp_borrowed:
+            path = getattr(self, "_current_cdp_download_path", None)
+            folder = f"Downloads folder: {path or self._effective_cdp_downloads_path()}"
+        else:
+            folder = (
+                "Downloads folder: not set - browser downloads are not saved or "
+                "tracked (pass downloads_path); printed PDFs go to a temp file"
+            )
+        records = self.downloads
+        if not records:
+            return f"{folder}\nNo downloads yet."
+        lines = [folder]
+        for d in records:
+            parts = [
+                f"status={d.status}",
+                f"name={d.file_name}",
+                f"size={d.file_size}",
+                f"path={d.path}",
+                f"url={d.url}",
+            ]
+            if d.source != "download":
+                parts.append(f"source={d.source}")
+            if d.error:
+                parts.append(f"error={d.error}")
+            lines.append("; ".join(parts))
+        return "\n".join(lines)
+
     async def save_pdf(
         self,
         filename: Optional[str] = None,
@@ -7670,27 +8050,62 @@ Before you return the element ref, reason about the state and elements for a sen
 
             page_key = _get_page_key(page)
 
-            if page_key in self._network_handlers:
-                try:
-                    page.remove_listener("request", self._network_handlers[page_key])
-                except Exception:
-                    pass
-
+            self._remove_network_listeners(page, page_key)
             self._network_requests[page_key] = []
+            # Request object -> its record, so the response / failure can be
+            # attached to the same entry (Playwright hands back the same
+            # Request object on response.request). Cleared together with the
+            # records on a consuming read, so it can't grow without bound.
+            records: Dict[Any, Dict[str, Any]] = {}
+            self._network_record_maps[page_key] = records
 
             def handle_request(request):
                 if page_key in self._network_requests:
-                    self._network_requests[page_key].append({
+                    rec = {
                         "url": request.url,
                         "method": request.method,
                         "resource_type": request.resource_type,
                         "headers": dict(request.headers) if request.headers else {},
                         # TODO: What should we do if the requested data volume is too large? Should we implement pagination?
                         "post_data": request.post_data if request.post_data else None,
-                    })
+                        "status": None,
+                    }
+                    self._network_requests[page_key].append(rec)
+                    records[request] = rec
+
+            def handle_response(response):
+                rec = records.get(response.request)
+                if rec is None:
+                    return
+                try:
+                    headers = dict(response.headers) if response.headers else {}
+                except Exception:
+                    headers = {}
+                rec["status"] = response.status
+                rec["status_text"] = response.status_text
+                rec["response_headers"] = headers
+                content_type = headers.get("content-type", "")
+                if rec["resource_type"] in _NETWORK_BODY_TYPES and _is_text_content_type(content_type):
+                    task = asyncio.create_task(_capture_response_body(response, rec))
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
+
+            def handle_request_failed(request):
+                rec = records.get(request)
+                if rec is not None:
+                    try:
+                        rec["failure"] = request.failure or "failed"
+                    except Exception:
+                        rec["failure"] = "failed"
 
             page.on("request", handle_request)
+            page.on("response", handle_response)
+            page.on("requestfailed", handle_request_failed)
             self._network_handlers[page_key] = handle_request
+            self._network_extra_handlers[page_key] = [
+                ("response", handle_response),
+                ("requestfailed", handle_request_failed),
+            ]
 
             result = "Network request capture started"
             logger.info(f"[start_network_capture] done {result}")
@@ -7701,6 +8116,23 @@ Before you return the element ref, reason about the state and elements for a sen
             error_msg = f"Failed to start network capture: {str(e)}"
             logger.error(f"[start_network_capture] {error_msg}")
             _raise_operation_error(error_msg)
+
+    def _remove_network_listeners(self, page: Any, page_key: str, strict: bool = False) -> None:
+        """Detach every network-capture listener registered for *page_key*."""
+        handlers: List[Tuple[str, Any]] = []
+        request_handler = self._network_handlers.pop(page_key, None)
+        if request_handler is not None:
+            handlers.append(("request", request_handler))
+        handlers.extend(self._network_extra_handlers.pop(page_key, []))
+        self._network_record_maps.pop(page_key, None)
+        first_error: Optional[Exception] = None
+        for event, handler in handlers:
+            try:
+                page.remove_listener(event, handler)
+            except Exception as e:
+                first_error = first_error or e
+        if strict and first_error is not None:
+            raise first_error
 
     async def stop_network_capture(self) -> str:
         """Stop capturing network requests and clean up resources.
@@ -7722,12 +8154,7 @@ Before you return the element ref, reason about the state and elements for a sen
             if page_key not in self._network_handlers:
                 _raise_state_error("No active network capture. Use network-start first.", code="NO_ACTIVE_CAPTURE")
 
-            try:
-                page.remove_listener("request", self._network_handlers[page_key])
-            except Exception:
-                pass
-            del self._network_handlers[page_key]
-
+            self._remove_network_listeners(page, page_key)
             self._network_requests.pop(page_key, None)
 
             result = "Network capture stopped"
@@ -7744,6 +8171,7 @@ Before you return the element ref, reason about the state and elements for a sen
         self,
         include_static: bool = False,
         clear: bool = True,
+        include_bodies: bool = False,
     ) -> str:
         """Get captured network requests.
 
@@ -7756,6 +8184,11 @@ Before you return the element ref, reason about the state and elements for a sen
         clear : bool, optional
             Whether to clear the captured buffer after retrieving. Default
             is True (consume-and-clear pattern).
+        include_bodies : bool, optional
+            Whether to include response bodies (``"response_body"``). Bodies
+            are captured for document / xhr / fetch responses with a text-like
+            content type and truncated to ``BRIDGIC_NETWORK_BODY_MAX_CHARS``
+            (default 20000) characters. Default False keeps the output small.
 
         Returns
         -------
@@ -7768,6 +8201,12 @@ Before you return the element ref, reason about the state and elements for a sen
               "document", "xhr", "fetch", "image", "stylesheet").
             - ``"headers"`` : dict — request headers.
             - ``"post_data"`` : str | null — request body for POST requests.
+            - ``"status"`` : int | null — HTTP status (null until a response
+              arrives); with it ``"status_text"`` and ``"response_headers"``.
+            - ``"failure"`` : str — present when the request failed (e.g.
+              ``net::ERR_CONNECTION_REFUSED``).
+            - ``"response_body"`` / ``"response_body_truncated"`` /
+              ``"response_body_error"`` — only with ``include_bodies=True``.
 
         Raises
         ------
@@ -7799,6 +8238,11 @@ Before you return the element ref, reason about the state and elements for a sen
 
             if clear and page_key in self._network_requests:
                 self._network_requests[page_key] = []
+                self._network_record_maps.get(page_key, {}).clear()
+
+            if not include_bodies:
+                body_keys = ("response_body", "response_body_truncated", "response_body_error")
+                requests = [{k: v for k, v in r.items() if k not in body_keys} for r in requests]
 
             result = json.dumps(requests, indent=2)
             logger.info(f"[get_network_requests] done count={len(requests)}")
@@ -8097,7 +8541,7 @@ Before you return the element ref, reason about the state and elements for a sen
 
             context = page.context
 
-            with open(filename, "r") as f:
+            with open(filename, "r", encoding="utf-8") as f:
                 state = json.load(f)
 
             cookies = state.get("cookies", [])
@@ -8147,7 +8591,7 @@ Before you return the element ref, reason about the state and elements for a sen
                                 _skipped_ls_items.append(f"{origin}/{name}")
                 finally:
                     try:
-                        await session.detach()
+                        await _detach_cdp_session(session)
                     except Exception:
                         pass
             elif origins_with_ls:
@@ -9088,7 +9532,7 @@ Before you return the element ref, reason about the state and elements for a sen
                 )
             finally:
                 try:
-                    await _session.detach()
+                    await _detach_cdp_session(_session)
                 except Exception:
                     pass
             # Use cssVisualViewport (not cssLayoutViewport) because it

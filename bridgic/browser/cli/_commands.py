@@ -293,7 +293,12 @@ def cmd_focus(ref: str) -> None:
 @click.option("--secret", is_flag=True, default=False,
               help="TEXT is a credential: keep it out of the result message and "
                    "of bridgic's logs. Your shell history still records it.")
-def cmd_fill(ref: str, text: str, submit: bool, secret: bool) -> None:
+@click.option("--slowly", is_flag=True, default=False,
+              help="Type one key at a time with a short pause (for date pickers and "
+                   "masked fields that break on a value set all at once).")
+@click.option("--no-clear", is_flag=True, default=False,
+              help="Keep the field's current content instead of clearing it first.")
+def cmd_fill(ref: str, text: str, submit: bool, secret: bool, slowly: bool, no_clear: bool) -> None:
     """Fill an input element by ref with TEXT."""
     try:
         _ok(send_command("fill", {
@@ -301,6 +306,8 @@ def cmd_fill(ref: str, text: str, submit: bool, secret: bool) -> None:
             "text": text,
             "submit": submit,
             "is_secret": secret,
+            "slowly": slowly,
+            "clear": not no_clear,
         }, start_if_needed=False))
     except Exception as exc:
         _err(exc)
@@ -701,6 +708,15 @@ def cmd_pdf(path: str) -> None:
         _err(exc)
 
 
+@cli.command("downloads", context_settings=CONTEXT_SETTINGS)
+def cmd_downloads() -> None:
+    """List downloads: status, file name, size, local path (incl. printed PDFs)."""
+    try:
+        _ok(send_command("downloads", start_if_needed=False))
+    except Exception as exc:
+        _err(exc)
+
+
 # ── Network ───────────────────────────────────────────────────────────────────
 
 @cli.command("network-start", context_settings=CONTEXT_SETTINGS)
@@ -726,10 +742,17 @@ def cmd_network_stop() -> None:
               help="Include static resources (images, scripts, stylesheets).")
 @click.option("--no-clear", is_flag=True, default=False,
               help="Keep requests after reading (default: clear after read).")
-def cmd_network(include_static: bool, no_clear: bool) -> None:
-    """Get captured network requests."""
+@click.option("--bodies", "include_bodies", is_flag=True, default=False,
+              help="Include response bodies of document/XHR/fetch text responses "
+                   "(truncated, see BRIDGIC_NETWORK_BODY_MAX_CHARS).")
+def cmd_network(include_static: bool, no_clear: bool, include_bodies: bool) -> None:
+    """Get captured network requests, with response status (and bodies with --bodies)."""
     try:
-        _ok(send_command("network", {"include_static": include_static, "clear": not no_clear}, start_if_needed=False))
+        _ok(send_command("network", {
+            "include_static": include_static,
+            "clear": not no_clear,
+            "include_bodies": include_bodies,
+        }, start_if_needed=False))
     except Exception as exc:
         _err(exc)
 

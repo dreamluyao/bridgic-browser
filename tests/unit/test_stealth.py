@@ -2,7 +2,10 @@
 Unit tests for the Stealth module.
 """
 
+import pytest
+
 from bridgic.browser.session import StealthConfig, StealthArgsBuilder, create_stealth_config
+from bridgic.browser.session import _stealth as _stealth_module
 from bridgic.browser.session._stealth import (
     CHROME_STEALTH_ARGS,
     CHROME_STEALTH_ARGS_HEADED,
@@ -368,11 +371,17 @@ class TestInitScriptPatches:
         assert "Intel Iris OpenGL Engine" in script
 
     def test_init_script_webgl_conditional_spoof(self):
-        """WebGL spoof must be conditional — only fires for SwiftShader/Google GPU."""
-        script = StealthArgsBuilder(StealthConfig()).get_init_script()
-        # Conditional check must be present
-        assert "_val.includes('Google')" in script
-        assert "_val.includes('SwiftShader')" in script
+        """WebGL spoof fires only for a SwiftShader renderer, decided on the renderer.
+
+        Keying the vendor swap on "Google" rewrote every real ANGLE GPU
+        ("Google Inc. (Intel)") into a mismatched vendor/renderer pair, which
+        Fingerprint Pro flags as tampering.
+        """
+        builder = StealthArgsBuilder(StealthConfig())
+        for script in (builder.get_init_script(), builder.get_worker_init_script()):
+            assert "SwiftShader" in script
+            assert "includes('Google')" not in script
+            assert "indexOf('Google')" not in script
         # Unconditional return must NOT be present (would break headed Apple Silicon)
         assert "if (parameter === 37445) return 'Intel Inc.';" not in script
         assert "if (parameter === 37446) return 'Intel Iris OpenGL Engine';" not in script
@@ -414,14 +423,33 @@ class TestInitScriptPatches:
         assert "'default'" in script
 
     def test_init_script_webdriver_conditional(self):
-        """navigator.webdriver must check the prototype first, not override unconditionally."""
+        """navigator.webdriver is only rewritten when true, on the prototype, never deleted.
+
+        Real Chrome reports `false` with the attribute present; deleting it is
+        classified by Fingerprint Pro as a `webdriver` bot.
+        """
         script = StealthArgsBuilder(StealthConfig()).get_init_script()
-        # Must check the prototype descriptor before patching — avoids creating
-        # a detectable own-property on navigator where real Chrome has none
+        assert "if (navigator.webdriver === true)" in script
         assert "Navigator.prototype, 'webdriver'" in script
-        assert "getOwnPropertyDescriptor" in script
-        # The unconditional one-liner form must not be present (that's the old broken form)
-        assert "Object.defineProperty(navigator, 'webdriver', { get: () => undefined });" not in script
+        assert "delete Navigator.prototype.webdriver" not in script
+        assert "Object.defineProperty(navigator, 'webdriver'" not in script
+
+    def test_init_script_only_patches_wrong_values(self):
+        """Overrides that real Chrome would expose as own properties are conditional.
+
+        Blanket overrides of window.chrome / languages / document focus state
+        tripped Fingerprint Pro's tampering signal even when the genuine values
+        were already right.
+        """
+        script = StealthArgsBuilder(StealthConfig()).get_init_script()
+        # chrome.runtime is absent on real pages; it must not trigger the replacement.
+        assert "!window.chrome.runtime" not in script
+        assert "if (!document.hasFocus())" in script
+        assert "if (document.visibilityState !== 'visible')" in script
+        assert "JSON.stringify(Array.from(navigator.languages || []))" in script
+        # Permissions API never reports 'default'; the patched state must be 'prompt'.
+        assert "state: Notification.permission === 'denied' ? 'default'" not in script
+        assert "return 'prompt';" in script
 
 
 class TestHeadedModeArgs:
@@ -474,6 +502,27 @@ class TestHeadedModeArgs:
         builder = StealthArgsBuilder(StealthConfig(use_new_headless=True))
         args = builder.build_args(headless_intent=False)
         assert "--headless=new" not in args
+
+    @pytest.mark.parametrize("headless_intent", [True, False])
+    def test_media_router_never_disabled(self, headless_intent):
+        """MediaRouter must stay enabled in both modes, even though Playwright's
+        default list disables it: without it the Presentation API answers
+        differently and Fingerprint Pro flags `chromium_automation`."""
+        args = StealthArgsBuilder(StealthConfig()).build_args(headless_intent=headless_intent)
+        df_args = [a for a in args if a.startswith("--disable-features=")]
+        assert len(df_args) == 1
+        features = df_args[0].split("=", 1)[1].split(",")
+        assert not set(features) & _stealth_module.FINGERPRINT_VISIBLE_FEATURES
+        assert "MediaRouter" not in features
+        # The rest of Playwright's list survives the filter.
+        pw = [f for f in _stealth_module._get_playwright_disabled_features() if f != "MediaRouter"]
+        assert set(pw) <= set(features)
+
+    def test_merge_disabled_features_dedups_and_filters(self):
+        merged = _stealth_module._merge_disabled_features(
+            ["A", "MediaRouter", "B"], ["B", "C", "MediaRouter"]
+        )
+        assert merged == ["A", "B", "C"]
 
     def test_headed_disable_features_includes_stealth(self):
         """Headed mode --disable-features= must include bridgic's stealth features."""
@@ -559,3 +608,125 @@ class TestCreateStealthConfig:
         assert "clipboard-read" in config.permissions
 
 
+
+
+# ---------------------------------------------------------------------------
+# _get_playwright_disabled_features — reading Playwright's default list
+# ---------------------------------------------------------------------------
+# bridgic appends its own --disable-features flag and Chrome honours only the
+# last one, so an empty result silently re-enables every feature Playwright
+# disables. These tests make a layout change in a future Playwright fail loudly.
+
+import logging
+import types
+
+import pytest
+
+from bridgic.browser.session import _stealth as _stealth_module
+
+
+def _fake_playwright(tmp_path, files: dict) -> types.SimpleNamespace:
+    pkg = tmp_path / "playwright"
+    for rel, content in files.items():
+        target = pkg / "driver" / "package" / "lib" / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    return types.SimpleNamespace(__file__=str(pkg / "__init__.py"))
+
+
+class TestPlaywrightDisabledFeatures:
+    def test_installed_playwright_list_is_found(self):
+        features = _stealth_module._get_playwright_disabled_features()
+        assert features, "Playwright's disabled-features list was not found"
+        # Disabled by every Playwright version bridgic has supported, and
+        # load-bearing for cross-origin OAuth iframes (see build_args).
+        assert "ThirdPartyStoragePartitioning" in features
+
+    def test_reads_standalone_module_layout(self, tmp_path, monkeypatch):
+        fake = _fake_playwright(tmp_path, {
+            "server/chromium/chromiumSwitches.js": (
+                'const disabledFeatures = (assistantMode) => [\n'
+                '  "AlphaFeature",\n'
+                '  assistantMode ? "BetaFeature" : "",\n'
+                '].filter(Boolean);\n'
+            ),
+        })
+        monkeypatch.setitem(__import__("sys").modules, "playwright", fake)
+        assert _stealth_module._get_playwright_disabled_features() == ["AlphaFeature", "BetaFeature"]
+
+    def test_reads_bundled_layout_and_ignores_comments(self, tmp_path, monkeypatch):
+        fake = _fake_playwright(tmp_path, {
+            "coreBundle.js": (
+                'var x = 1;\n'
+                '    disabledFeatures = [\n'
+                '      // See "NotAFeature" in this comment\n'
+                '      "AlphaFeature",\n'
+                '      "BetaFeature"\n'
+                '    ].filter(Boolean);\n'
+            ),
+        })
+        monkeypatch.setitem(__import__("sys").modules, "playwright", fake)
+        assert _stealth_module._get_playwright_disabled_features() == ["AlphaFeature", "BetaFeature"]
+
+    def test_missing_list_warns_and_returns_empty(self, tmp_path, monkeypatch, caplog):
+        fake = _fake_playwright(tmp_path, {"coreBundle.js": "var nothing = 1;\n"})
+        monkeypatch.setitem(__import__("sys").modules, "playwright", fake)
+        with caplog.at_level(logging.WARNING, logger=_stealth_module.__name__):
+            assert _stealth_module._get_playwright_disabled_features() == []
+        assert "disable-features" in caplog.text
+
+
+class TestWorkerWrapperScript:
+    """R3 worker wrapper: shape of the generated init script.
+
+    Real-browser behaviour (every worker kind still runs, stealth runs first)
+    is covered by tests/integration/test_stealth_workers.py.
+    """
+
+    def _script(self) -> str:
+        return StealthArgsBuilder(StealthConfig()).get_init_script()
+
+    def test_module_workers_use_ordered_static_imports_not_import_scripts(self):
+        script = self._script()
+        assert "options.type === 'module'" in script
+        assert "'import ' + JSON.stringify(_bridgicStealthModuleURL)" in script
+
+    def test_worker_urls_are_resolved_to_absolute_before_wrapping(self):
+        assert "new URL(String(scriptURL), location.href).href" in self._script()
+
+    def test_service_worker_register_is_not_wrapped(self):
+        """blob: service worker scripts are always rejected by browsers."""
+        assert "navigator.serviceWorker.register =" not in self._script()
+
+    def test_object_url_patches_are_disguised_as_native(self):
+        script = self._script()
+        assert "}, 'createObjectURL');" in script
+        assert "}, 'revokeObjectURL');" in script
+
+    def test_worker_stealth_body_is_substituted(self):
+        script = self._script()
+        assert '"__BRIDGIC_WORKER_STEALTH__"' not in script  # the literal, not the comment
+        assert "__BRIDGIC_WORKER_LANGS__" not in script
+
+
+class TestWorkerWrapPolicyAndUA:
+    """Wrap only blob:/data: workers; UA consistency for shared/service workers."""
+
+    def test_only_blob_and_data_workers_are_wrapped(self):
+        script = StealthArgsBuilder(StealthConfig()).get_init_script()
+        assert "return u.startsWith('blob:') || u.startsWith('data:');" in script
+        # Same-origin URL workers used to be wrapped too, which broke their
+        # relative fetch/XHR/importScripts (base URL became blob:).
+        assert "parsed.origin === location.origin" not in script
+
+    def test_worker_body_cleans_headless_ua_and_pins_user_agent_data(self):
+        body = StealthArgsBuilder(StealthConfig()).get_worker_init_script()
+        assert "indexOf('HeadlessChrome') !== -1" in body
+        assert "Object.defineProperty(navigator, 'userAgentData'" in body
+        assert "getHighEntropyValues" in body
+
+    def test_ua_metadata_full_version_list_matches_brands(self):
+        from bridgic.browser.session._stealth import build_ua_metadata
+        meta = build_ua_metadata("156.0.8078.4")
+        assert [b["brand"] for b in meta["fullVersionList"]] == [b["brand"] for b in meta["brands"]]
+        assert meta["fullVersionList"][0] == {"brand": "Google Chrome", "version": "156.0.8078.4"}

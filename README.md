@@ -8,7 +8,7 @@
 
 ### Features
 
-- **Comprehensive CLI Tools** - 68 tools organized into 15 categories; Designed to integrate with any AI agent
+- **Comprehensive CLI Tools** - 69 tools organized into 15 categories; Designed to integrate with any AI agent
 - **Python-based Tools** - Used for agent / workflow code generation; Easier integration with [Bridgic](https://github.com/bitsky-tech/bridgic) 
 - **Snapshot with Semantic Invariance** - A representation of page snapshot based on accessibility tree and a specially designed ref-generation algorithm that ensures element refs remain unchanged across page reloads
 - **Skills** - Used for guided exploration and code generation; Compatible with most of coding agents
@@ -168,7 +168,7 @@ if __name__ == "__main__":
 
 ### CLI Tools
 
-`bridgic-browser` ships with a command-line interface for controlling a browser from the terminal (68 tools organized into 15 categories). A persistent daemon process holds a browser instance; each CLI invocation connects over a Unix domain socket and exits immediately.
+`bridgic-browser` ships with a command-line interface for controlling a browser from the terminal (69 tools organized into 15 categories). A persistent daemon process holds a browser instance; each CLI invocation connects over a Unix domain socket and exits immediately.
 
 #### Configuration
 
@@ -199,15 +199,16 @@ for the architecture.
 
 #### Benchmark
 
-Last verified 2026-05-12 (Playwright Chromium 143 / system Chrome 147 on macOS).
+Last verified 2026-12-17 (Playwright 1.64 bundled Chromium 156 / system Chrome 159 on Windows 11),
+except where noted.
 
 | Site | bridgic Result |
 |---|---|
-| `bot.sannysoft.com` | 0 / 57 fail (both modes) |
-| `bot.incolumitas.com` | 0 fail (both modes) |
+| `demo.fingerprint.com/web-scraping` | Pass (both modes): `Bot: Not detected`, `Browser Tampering: Not detected` |
+| `bot.sannysoft.com` | 0 fail (headless); 3 plugin checks fail (headed, see [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-headed-mode-reports-an-empty-plugin-list)) |
+| `bot.incolumitas.com` | `WEBDRIVER` only (headless; genuine Chrome fails it too, see [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-botincolumitascom-reports-webdriver-as-fail)); + `pluginArray` / `pluginsLength` (headed) |
 | `browserscan.net/bot-detection` | 0 abnormal / 19 normal (both modes) |
-| `demo.fingerprint.com/web-scraping` | Pass (headed mode) |
-| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | score = 0.9 (both modes) |
+| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | score = 0.9 (both modes; last verified 2026-05-12) |
 
 #### Coverage
 
@@ -215,22 +216,29 @@ Last verified 2026-05-12 (Playwright Chromium 143 / system Chrome 147 on macOS).
 
 - **Anti-introspection foundation** — `Function.prototype.toString`
   interception defeats `.toString()` probes
-- **navigator** — `webdriver` (deleted from `Navigator.prototype` to match
-  `--disable-blink-features=AutomationControlled` semantics; `'webdriver' in
-  navigator` returns `false`), `plugins` & `mimeTypes` (with native
+- **Patch only what's wrong** — each patch checks the live value first and leaves
+  values that already match real Chrome alone, because a blanket override is a
+  tampering signal in its own right
+- **navigator** — `webdriver` (kept as real Chrome has it: `false`, attribute
+  present; only a `true` value is rewritten), `plugins` & `mimeTypes` (with native
   `PluginArray` / `MimeTypeArray` prototypes; `item(i)` truncates `i` to
   uint32 per Web IDL §3.2.4), `languages`, `deviceMemory`,
   `hardwareConcurrency`, `connection`, `permissions.query`
-- **window / document** — `chrome` (`runtime`/`csi`/`loadTimes`),
+- **window / document** — `chrome` (`loadTimes`/`csi`/`app` when missing),
   `outerWidth/Height`, `hasFocus`/`hidden`/`visibilityState`,
   `Notification.permission`
-- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER (replaces SwiftShader /
-  generic-vendor leaks)
+- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER (replaced as a pair, only for a
+  SwiftShader renderer)
+- **Launch flags** — Playwright's default `--disable-features` list is kept
+  except `MediaRouter`, whose absence the Presentation API exposes
 - **UA / Sec-CH-UA** (headless-only via CDP `Emulation.setUserAgentOverride`)
   — `navigator.userAgent`, `userAgentData.brands`
-- **Web Worker / SharedWorker / Service Worker** (race-proof injection via
-  constructor wrap + `importScripts`) — main↔worker consistency for
-  `deviceMemory`, `languages`, `vendor`, `productSub`, `vendorSub`, WebGL
+- **Web Worker / SharedWorker / Service Worker** — main↔worker consistency for
+  `deviceMemory`, `languages`, `vendor`, `productSub`, `vendorSub`, WebGL, and
+  `userAgent` / `userAgentData` in shared and service workers. Race-proof
+  constructor-wrap injection for `blob:` / `data:` workers (the pattern
+  detectors use); workers loaded from a URL run untouched and are patched
+  right after start ([known limitations](docs/KNOWN_LIMITATIONS.md))
 - **CDP-attach detection** — `Debugger.setSkipAllPauses`, `console.*` `Error`
   pre-stringify (blocks `error.stack` getter probes)
 - **Anti devtools-detector** — `console.table` timing neutralization,
@@ -410,7 +418,7 @@ browser = Browser(cdp="ws://localhost:9222/devtools/browser/...")
 | Wait | `wait [SECONDS] [TEXT] [--gone]`, `wait-element ROLE NAME [--state STATE]` |
 | Tabs | `tabs`, `new-tab`, `switch-tab`, `close-tab` |
 | Evaluate | `eval`, `eval-on` |
-| Capture | `screenshot`, `pdf` |
+| Capture | `screenshot`, `pdf`, `downloads` |
 | Network | `network-start`, `network-stop`, `network`, `wait-network` |
 | Dialog | `dialog-setup`, `dialog`, `dialog-remove` |
 | Storage | `storage-save`, `storage-load`, `cookies-clear`, `cookies`, `cookie-set` |
@@ -427,7 +435,7 @@ bridgic-browser scroll -h
 
 ### Python Tools
 
-Bridgic Browser provides 68 tools organized into 15 categories. Use `BrowserToolSetBuilder` with category/name selection for scenario-focused tool sets.
+Bridgic Browser provides 69 tools organized into 15 categories. Use `BrowserToolSetBuilder` with category/name selection for scenario-focused tool sets.
 
 #### Category-based Selection
 
@@ -534,9 +542,10 @@ tools = [*builder1.build()["tool_specs"], *builder2.build()["tool_specs"]]
 - `wait_for(time_seconds, text, text_gone, selector, state, timeout)` - Wait for conditions
 - `wait_for_element(role, accessible_name, state="visible", timeout=30.0)` - Poll a single element (identified by role + accessible name) until it reaches a state; never raises on a miss — returns `"READY"`, `"TIMEOUT: ..."`, or `"AMBIGUOUS: ..."`
 
-**Capture (2 tools):**
+**Capture (3 tools):**
 - `take_screenshot(filename=None, ref=None, full_page=False, type="png")` - Capture screenshot
 - `save_pdf(filename)` - Save page as PDF
+- `get_downloads()` - List downloads with status, local path and size (incl. `window.print()` PDFs)
 
 **Network (4 tools):**
 - `start_network_capture()` / `stop_network_capture()` / `get_network_requests()` - Network monitoring
@@ -789,8 +798,67 @@ CLI client converts daemon failures into `BridgicBrowserCommandError`, and CLI o
 ### Requirements
 
 - Python 3.10+
-- Playwright 1.57+
+- Playwright 1.64.x (pinned; see below)
 - Pydantic 2.11+
+
+#### Playwright version pin and snapshot format
+
+bridgic pins Playwright to one minor version because its snapshots and refs are built on
+Playwright's AI-mode aria snapshot, which changes between releases. Since Playwright 1.62
+(bridgic on 1.64.x):
+
+- An element whose name was computed from its content is printed **without a name** when the
+  elements that make up that name are printed beneath it; the name stays on those children.
+  Examples: a table `row` (its cells), a `cell` holding a link, an icon link or button named
+  by its `<img>`/`<svg>` (`link` > `img "PDF Image"`), a link wrapping a button, a `menuitem`
+  wrapping a link. Elements named by their own text, a label, `aria-label` or `title` keep
+  their names.
+- Child lines that only repeat their parent's name are removed - `button "Save"` no longer
+  has a `generic: Save` child, and a `<legend>` no longer appears under its `group`.
+- Unnamed, non-clickable images are removed, adjacent text is merged, and an unlabelled
+  number input is named by its placeholder.
+
+Refs hash role + name, so the refs of every element whose name changed change too -
+including such icon links and buttons. Automations that match `- role "name"` lines should
+match the name as optional and read it from the line that prints it;
+`scripts/qa/scan-snapshot-format-risks.py <project>` finds code affected by this.
+
+Upgrade Playwright deliberately: compare snapshots across the old and new version with
+`scripts/qa/compare-snapshots.py` before moving the pin.
+
+#### Keeping the browser patched
+
+`playwright install` downloads a Chromium frozen at Playwright's build (156 for 1.64.x),
+which vulnerability scanners will flag as it ages. bridgic launches that **full Chromium**
+by default (stealth mode runs it with `--headless=new`; `chrome-headless-shell` is only
+used with stealth off or `use_new_headless: false`).
+
+To run a patched browser with the **same launch flags** as the bundled one, point bridgic
+at a full Chrome and opt in with `apply_to_custom_binary`:
+
+```json
+{
+  "channel": "chrome",
+  "stealth": { "apply_to_custom_binary": true }
+}
+```
+
+- `"channel": "chrome"` uses system Chrome stable, patched by the OS (e.g.
+  `google-chrome-stable` from Google's apt repository). Alternatively set
+  `"executable_path"` to a full `chrome` build from
+  [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) that your
+  pipeline re-installs on each Chrome stable release.
+- Without `apply_to_custom_binary`, a `channel` / `executable_path` binary is launched
+  without bridgic's stealth Chrome flags (the JS init script and removal of
+  `--enable-automation` still apply) - the long-standing behaviour, unchanged.
+- `apply_to_custom_binary` is for full Chrome only, not `chrome-headless-shell`. To use a
+  newer headless shell instead, set `"executable_path"` to it with `"headless": true`
+  and leave the option off.
+- **Node.js:** Playwright runs its driver on a Node.js bundled in the wheel. Set
+  `PLAYWRIGHT_NODEJS_PATH` to a patched system Node.js if scanners flag the bundled one.
+
+A newer browser than Playwright was built against usually works but is not guaranteed;
+run the integration suite against your current browser on a schedule.
 
 ### Community
 

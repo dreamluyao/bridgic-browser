@@ -29,7 +29,9 @@ def main() -> None:
         sys.exit(3)
 
     if len(sys.argv) >= 2 and sys.argv[1] == "daemon":
+        from bridgic.browser.cli import ensure_utf8_stdio
         from bridgic.browser.cli._daemon import main as daemon_main
+        ensure_utf8_stdio()
         daemon_main()
     else:
         from bridgic.browser.cli import main as cli_main

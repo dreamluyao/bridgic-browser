@@ -124,9 +124,9 @@ This model is the foundation of all correspondence in this guide.
   - Unlike `wait`/`wait_for` and every `verify-*`/`verify_*` command, this **never fails/raises on a miss** — it returns `"READY"`, `"TIMEOUT: ..."`, or `"AMBIGUOUS: ..."` as its result text (CLI exit code stays 0 either way), so generated code should branch on the returned string instead of catching an exception.
   - `--state` / `state` accepts `visible` (default), `hidden`, `attached`, `enabled`, `disabled`, `checked`, `unchecked`, `editable` — same vocabulary as `verify-state` / `verify_element_state`.
   - Not a substitute for resolving one of several elements that share a role and name (e.g. a repeated per-row control) — it reports `"AMBIGUOUS"` rather than guessing; disambiguate those via a snapshot ref instead.
-- `fill REF TEXT [--submit] [--secret]` -> `input_text_by_ref(ref, text, submit=False, is_secret=False)`
+- `fill REF TEXT [--submit] [--secret] [--slowly] [--no-clear]` -> `input_text_by_ref(ref, text, submit=False, is_secret=False, slowly=False, clear=True)`
   - `--secret` -> `is_secret=True`
-  - SDK-only params: `clear=True` (clear field before typing), `slowly=False` (type char-by-char with key events)
+  - `--slowly` -> `slowly=True` (one key at a time, ~100 ms apart: date pickers, masked fields); `--no-clear` -> `clear=False` (keep existing text)
 - `is_secret` / `--secret` - **what it does and does not cover.** See [Secret values](#secret-values-is_secret) below before relying on it.
 - `scroll --dy Y --dx X` -> `mouse_wheel(delta_x=X, delta_y=Y)`
 - `mouse-click X Y` / `mouse-move X Y` / `mouse-drag X1 Y1 X2 Y2` — **coordinates are viewport pixels from the top-left corner**
@@ -245,8 +245,8 @@ These CLI behaviors have no direct SDK equivalent or work differently:
 | `fill-form` input format | JSON string on command line | Python list of dicts |
 | `take_screenshot` return value | CLI always writes to a file path | SDK: `filename=None` returns base64 data URL; `filename="path.png"` writes file |
 | Video file write timing | `video-stop` stops the recorder and saves the `.webm` file immediately | Same for SDK: `stop_video()` saves the file immediately — no page close needed |
-| PDF link click | File downloads to `~/Downloads` (non-CDP) or `downloads_path`; no viewer opens | Same — file appears in `browser.downloaded_files` |
-| `window.print()` triggered by page | Saved as `print-YYYYMMDD-HHMMSS.pdf` in `downloads_path` (or temp); no dialog | Same — file appears in `browser.downloaded_files` with `file_type="pdf"` |
+| PDF link click | File downloads to `~/Downloads` (non-CDP) or `downloads_path`; no viewer opens; `downloads` shows it | Same — `browser.downloads` (all statuses) / `browser.downloaded_files` (completed) |
+| `window.print()` triggered by page | Saved as `print-YYYYMMDD-HHMMSS.pdf` in the downloads folder (or temp); no dialog; `downloads` lists it with `source=print` | Same — in `browser.downloads` / `downloaded_files` with `source="print"`, `file_type="pdf"` |
 
 ## Practical Rule for Mixed Tasks
 

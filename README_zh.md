@@ -196,30 +196,32 @@ bridgic 内置工业级隐身层，在不依赖定制 Chromium 二进制、代�
 
 #### Benchmark
 
-最近一次验证：2026-05-12（Playwright Chromium 143 / 系统 Chrome 147，macOS）。
+最近一次验证：2026-12-17（Playwright 1.64 自带 Chromium 156 / 系统 Chrome 159，Windows 11），另有注明除外。
 
 | 站点 | bridgic 结果 |
 |---|---|
-| `bot.sannysoft.com` | 0 / 57 fail（两种模式） |
-| `bot.incolumitas.com` | 0 fail（两种模式） |
+| `demo.fingerprint.com/web-scraping` | 通过（两种模式）：`Bot: Not detected`、`Browser Tampering: Not detected` |
+| `bot.sannysoft.com` | 0 fail（无头）；有头模式 3 项 plugin 检查失败，见 [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-headed-mode-reports-an-empty-plugin-list) |
+| `bot.incolumitas.com` | 仅 `WEBDRIVER`（无头；真实 Chrome 同样失败，见 [Known Limitations](docs/KNOWN_LIMITATIONS.md#stealth-botincolumitascom-reports-webdriver-as-fail)）；有头另加 `pluginArray` / `pluginsLength` |
 | `browserscan.net/bot-detection` | 0 abnormal / 19 normal（两种模式） |
-| `demo.fingerprint.com/web-scraping` | 通过（有头模式） |
-| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | 评分 = 0.9（两种模式） |
+| `recaptcha-demo.appspot.com` (reCAPTCHA v3) | 评分 = 0.9（两种模式；最近验证于 2026-05-12） |
 
 #### 覆盖范围
 
 24+ 项检测向量，在 JS + CDP 层完成补丁：
 
 - **反内省基础设施** — `Function.prototype.toString` 拦截，挫败 `.toString()` 探测
-- **navigator** — `webdriver`（从 `Navigator.prototype` 上整体 delete，与
-  `--disable-blink-features=AutomationControlled` 语义一致；`'webdriver' in
-  navigator` 返回 `false`）、`plugins` 和 `mimeTypes`（继承原生
+- **只修正错误的值** — 每个补丁先检查实际值，已与真实 Chrome 一致的值保持不动；
+  无条件覆盖本身就是篡改信号
+- **navigator** — `webdriver`（保持真实 Chrome 的状态：值为 `false`、属性存在；
+  仅当值为 `true` 时改写）、`plugins` 和 `mimeTypes`（继承原生
   `PluginArray` / `MimeTypeArray` prototype；`item(i)` 按 Web IDL §3.2.4
   做 uint32 截断）、`languages`、`deviceMemory`、`hardwareConcurrency`、
   `connection`、`permissions.query`
-- **window / document** — `chrome`（完整 `runtime`/`csi`/`loadTimes`）、
+- **window / document** — `chrome`（缺失时补 `loadTimes`/`csi`/`app`）、
   `outerWidth/Height`、`hasFocus`/`hidden`/`visibilityState`、`Notification.permission`
-- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER（替换 SwiftShader / 通用厂商泄漏）
+- **WebGL** — UNMASKED_VENDOR / UNMASKED_RENDERER（仅当 renderer 为 SwiftShader 时成对替换）
+- **启动参数** — 保留 Playwright 默认的 `--disable-features` 列表，但去掉 `MediaRouter`（禁用后 Presentation API 的行为会暴露）
 - **UA / Sec-CH-UA**（无头模式独占，通过 CDP `Emulation.setUserAgentOverride`）
   — `navigator.userAgent`、`userAgentData.brands`
 - **Web Worker / SharedWorker / Service Worker**（通过构造器 wrap + `importScripts`
@@ -782,8 +784,56 @@ CLI 客户端将 daemon 失败转换为 `BridgicBrowserCommandError`，CLI 输�
 ### 环境要求
 
 - Python 3.10+
-- Playwright 1.57+
+- Playwright 1.64.x（固定版本，见下文）
 - Pydantic 2.11+
+
+#### Playwright 版本固定与 snapshot 格式
+
+bridgic 将 Playwright 固定在一个次版本上，因为 snapshot 和 ref 构建在 Playwright 的 AI 模式
+aria snapshot 之上，而它会随版本变化。自 Playwright 1.62 起（bridgic 使用 1.64.x）：
+
+- 名称由其内容计算得出的元素，如果组成该名称的元素已在其下方单独输出，则该元素**不再输出名称**；
+  名称保留在这些子元素上。例如：表格 `row`（其单元格）、包含链接的 `cell`、由 `<img>`/`<svg>`
+  命名的图标链接或按钮（`link` > `img "PDF Image"`）、包裹按钮的链接、包裹链接的 `menuitem`。
+  由自身文本、label、`aria-label` 或 `title` 命名的元素保留名称。
+- 仅重复父节点名称的子行会被移除——`button "Save"` 下不再有 `generic: Save`，`<legend>` 也不再
+  出现在其 `group` 之下。
+- 无名称且不可点击的图片会被移除，相邻文本会被合并，没有 label 的数字输入框以其 placeholder 命名。
+
+ref 由 role + name 哈希生成，因此名称发生变化的元素其 ref 也随之变化——包括上述图标链接和按钮。
+匹配 `- role "name"` 行的自动化应将名称视为可选，并从实际输出该名称的那一行读取；
+`scripts/qa/scan-snapshot-format-risks.py <project>` 可找出受影响的代码。
+
+升级 Playwright 时请有计划地进行：在调整版本固定前，用 `scripts/qa/compare-snapshots.py` 对比新旧版本的 snapshot。
+
+#### 保持浏览器安全更新
+
+`playwright install` 下载的 Chromium 固定在 Playwright 构建时的版本（1.64.x 对应 156），时间久了会被
+漏洞扫描工具标记。bridgic 默认启动的是**完整版 Chromium**（stealth 模式下以 `--headless=new` 运行；
+只有关闭 stealth 或设置 `use_new_headless: false` 时才使用 `chrome-headless-shell`）。
+
+如需使用打过补丁的浏览器，并保持与内置浏览器**相同的启动参数**，请将 bridgic 指向完整版 Chrome，并开启
+`apply_to_custom_binary`：
+
+```json
+{
+  "channel": "chrome",
+  "stealth": { "apply_to_custom_binary": true }
+}
+```
+
+- `"channel": "chrome"` 使用由操作系统更新的 Chrome 稳定版（例如通过 Google 的 apt 源安装
+  `google-chrome-stable`）。也可以将 `"executable_path"` 指向
+  [Chrome for Testing](https://googlechromelabs.github.io/chrome-for-testing/) 的完整版 `chrome`，
+  并由你的流水线在每次 Chrome 稳定版发布后重新安装。
+- 不开启 `apply_to_custom_binary` 时，`channel` / `executable_path` 指定的浏览器启动时不带 bridgic 的
+  stealth Chrome 参数（JS 注入脚本和移除 `--enable-automation` 仍然生效）——与以往行为一致，没有变化。
+- `apply_to_custom_binary` 仅适用于完整版 Chrome，不适用于 `chrome-headless-shell`。如需使用较新的
+  headless shell，请将 `"executable_path"` 指向它并设置 `"headless": true`，不要开启该选项。
+- **Node.js：** Playwright 的驱动运行在 wheel 内置的 Node.js 上。如扫描工具标记内置版本，可将
+  `PLAYWRIGHT_NODEJS_PATH` 指向已打补丁的系统 Node.js。
+
+比 Playwright 构建时更新的浏览器通常可以工作，但不保证兼容；请定期针对当前浏览器运行集成测试。
 
 ### 社区
 

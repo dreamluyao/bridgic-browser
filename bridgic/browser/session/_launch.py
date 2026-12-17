@@ -128,6 +128,49 @@ Intentionally narrow: bare phrases like ``"has been closed"`` or
 retries. Only the full Playwright transient-launch phrase is matched."""
 
 
+_USERNS_RESTRICT_SYSCTL = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")
+
+
+def _linux_sandbox_unusable(uses_system_chrome: bool) -> Optional[str]:
+    """Why Chromium's sandbox cannot start on this Linux host, or None.
+
+    - Root: Chrome refuses to run its sandbox as root.
+    - Ubuntu 23.10+ (incl. 24.04 / 26.04) sets
+      ``kernel.apparmor_restrict_unprivileged_userns=1``: only binaries with an
+      AppArmor profile may create the user namespaces the sandbox needs.
+      Playwright's bundled Chromium has none, so launching it with
+      ``chromium_sandbox=True`` dies with "Chromium sandboxing failed!".
+      A Google Chrome installed from its .deb ships a profile, so a system
+      Chrome is left alone here (the launch-time fallback covers it if not).
+    """
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        if os.geteuid() == 0:
+            return "running as root (Chrome does not allow its sandbox as root)"
+    except AttributeError:
+        pass
+    if not uses_system_chrome:
+        try:
+            if _USERNS_RESTRICT_SYSCTL.read_text().strip() == "1":
+                return (
+                    "kernel.apparmor_restrict_unprivileged_userns=1 and the bundled "
+                    "Chromium has no AppArmor profile (Ubuntu 23.10+)"
+                )
+        except OSError:
+            pass
+    return None
+
+
+_SANDBOX_FAILURE_TOKENS = ("sandboxing failed", "no usable sandbox")
+
+
+def _is_sandbox_launch_failure(exc: BaseException) -> bool:
+    """True if a launch failed because Chromium's sandbox could not start."""
+    msg = str(exc).lower()
+    return any(tok in msg for tok in _SANDBOX_FAILURE_TOKENS)
+
+
 def _is_retriable_launch_exc(exc: BaseException) -> bool:
     """Return True if *exc* looks like a transient Playwright launch failure.
 
